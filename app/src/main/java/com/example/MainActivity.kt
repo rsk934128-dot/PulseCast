@@ -78,6 +78,7 @@ import com.example.calls.ScreenShareService
 import com.example.data.CallSession
 import com.example.data.PulseCastRepository
 import com.example.media.FirebaseStorageVideoUploader
+import com.example.security.configureAppCheck
 import com.example.ui.PulseCastViewModel
 import com.example.ui.UiState
 import com.example.ui.components.CreatorProfileDialog
@@ -97,6 +98,7 @@ import kotlinx.coroutines.delay
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -113,6 +115,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        configureAppCheck(this, intent)
         dispatchCallIntent(intent)
     }
 

@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.CallSession
 import com.example.data.UserAccount
+import com.example.security.configureAppCheck
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
@@ -65,6 +66,7 @@ class IncomingCallListenerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        configureAppCheck(applicationContext, null)
         CallIncomingCoordinator.isBackgroundServiceRunning = true
         notificationManager = CallNotificationManager(this)
         ringtoneController = CallRingtoneController(this)
