@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -67,10 +68,13 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.authStateFlow
 import com.example.calls.CallActionBus
 import com.example.calls.CallActionReceiver
+import com.example.calls.CallIncomingCoordinator
 import com.example.calls.CallNotificationAction
 import com.example.calls.CallNotificationManager
 import com.example.calls.CallRingtoneController
+import com.example.calls.IncomingCallListenerService
 import com.example.calls.IncomingCallOverlay
+import com.example.data.CallSession
 import com.example.data.PulseCastRepository
 import com.example.media.FirebaseStorageVideoUploader
 import com.example.ui.PulseCastViewModel
@@ -92,6 +96,10 @@ import kotlinx.coroutines.delay
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         enableEdgeToEdge()
         dispatchCallIntent(intent)
         setContent {
@@ -111,8 +119,38 @@ class MainActivity : ComponentActivity() {
         intent ?: return
         val roomCode = intent.getStringExtra(CallActionReceiver.EXTRA_ROOM_CODE).orEmpty().trim()
         val callAction = intent.getStringExtra(CallActionReceiver.EXTRA_CALL_ACTION) ?: intent.action
-        if (roomCode.isNotEmpty() && callAction == CallActionReceiver.ACTION_ANSWER_CALL) {
-            CallActionBus.emit(CallNotificationAction.Answer(roomCode))
+        if (roomCode.isEmpty()) return
+
+        when (callAction) {
+            CallActionReceiver.ACTION_ANSWER_CALL -> {
+                CallIncomingCoordinator.dismissCall(roomCode)
+                CallRingtoneController.stopAllGlobal(this)
+                CallNotificationManager(this).dismissIncomingCallNotification()
+                CallActionBus.setIncomingPreview(null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    (getSystemService(KEYGUARD_SERVICE) as? KeyguardManager)
+                        ?.requestDismissKeyguard(this, null)
+                }
+                CallActionBus.emit(CallNotificationAction.Answer(roomCode))
+            }
+
+            CallActionReceiver.ACTION_SHOW_INCOMING_CALL -> {
+                if (!CallIncomingCoordinator.isDismissed(roomCode)) {
+                    val callerName = intent.getStringExtra(CallActionReceiver.EXTRA_CALLER_NAME).orEmpty()
+                    val callType = intent.getStringExtra(CallActionReceiver.EXTRA_CALL_TYPE).orEmpty().ifBlank { "video" }
+                    val hostId = intent.getStringExtra(CallActionReceiver.EXTRA_HOST_ID).orEmpty()
+                    CallActionBus.setIncomingPreview(
+                        CallSession(
+                            id = roomCode,
+                            hostId = hostId,
+                            hostName = callerName,
+                            roomCode = roomCode,
+                            callType = callType,
+                            status = "ringing"
+                        )
+                    )
+                }
+            }
         }
     }
 }
@@ -145,7 +183,15 @@ fun AppNavigation() {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    val context = LocalContext.current
     val user = remember(currentUser, authRefreshTick) { currentUser ?: auth.currentUser }
+
+    LaunchedEffect(user?.uid) {
+        if (user == null) {
+            CallIncomingCoordinator.setSessionPrefs(context, null, false)
+            IncomingCallListenerService.stop(context)
+        }
+    }
 
     if (user == null) {
         AuthScreen(onAuthSuccess = { authRefreshTick++ })
@@ -196,6 +242,8 @@ private fun PulseCastMainShell(
     val context = LocalContext.current
     val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
     val incomingCall by viewModel.incomingCallSession.collectAsStateWithLifecycle()
+    val serviceIncomingCall by CallIncomingCoordinator.serviceIncomingCall.collectAsStateWithLifecycle()
+    val pendingIncomingPreview by CallActionBus.pendingIncomingPreview.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCallSession.collectAsStateWithLifecycle()
     val activeCallSignals by viewModel.activeCallSignals.collectAsStateWithLifecycle()
     val userAccount by viewModel.userAccountState.collectAsStateWithLifecycle()
@@ -228,7 +276,11 @@ private fun PulseCastMainShell(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { }
+    ) { granted ->
+        if (granted && userAccount?.pushCallAlerts != false) {
+            IncomingCallListenerService.start(context)
+        }
+    }
 
     LaunchedEffect(Unit) {
         callNotificationManager.ensureChannels()
@@ -242,45 +294,81 @@ private fun PulseCastMainShell(
         }
     }
 
+    val pushAlertsEnabled = userAccount?.pushCallAlerts != false
+    LaunchedEffect(currentUserId, pushAlertsEnabled) {
+        CallIncomingCoordinator.setSessionPrefs(context, currentUserId, pushAlertsEnabled)
+        if (pushAlertsEnabled) {
+            IncomingCallListenerService.start(context)
+        } else {
+            IncomingCallListenerService.stop(context)
+        }
+    }
+
     DisposableEffect(callRingtoneController, callNotificationManager) {
         onDispose {
+            callRingtoneController.stopOutgoingRingback()
             callRingtoneController.release()
-            callNotificationManager.dismissIncomingCallNotification()
+            if (!CallIncomingCoordinator.isBackgroundServiceRunning) {
+                callNotificationManager.dismissIncomingCallNotification()
+            }
             callNotificationManager.dismissOngoingCallNotification()
         }
     }
 
     LaunchedEffect(pendingNotificationAction) {
         val action = pendingNotificationAction ?: return@LaunchedEffect
-        viewModel.handleCallNotificationAction(action)
         if (action is CallNotificationAction.Answer) {
+            CallIncomingCoordinator.dismissCall(action.roomCode)
+            CallRingtoneController.stopAllGlobal(context)
+            callRingtoneController.stopIncomingRingtone()
+            callNotificationManager.dismissIncomingCallNotification()
+            CallActionBus.setIncomingPreview(null)
             currentTab = PulseTab.CALLS
         }
+        viewModel.handleCallNotificationAction(action)
         CallActionBus.clear(action)
     }
 
-    LaunchedEffect(incomingCall?.id, incomingCall?.status, userAccount?.pushCallAlerts) {
-        val call = incomingCall
-        if (call != null && userAccount?.pushCallAlerts != false) {
-            callNotificationManager.showIncomingCallNotification(call)
-            callRingtoneController.startIncomingRingtone(call.roomCode.ifBlank { call.id })
-        } else {
-            callRingtoneController.stopIncomingRingtone()
-            callNotificationManager.dismissIncomingCallNotification()
-        }
+    LaunchedEffect(viewModel) {
+        kotlinx.coroutines.flow.combine(
+            viewModel.incomingCallSession,
+            viewModel.userAccountState
+        ) { call, account -> call to (account?.pushCallAlerts != false) }
+            .collect { (call, alertsEnabled) ->
+                if (call != null && alertsEnabled) {
+                    val roomCode = call.roomCode.ifBlank { call.id }
+                    if (!CallIncomingCoordinator.isBackgroundServiceRunning &&
+                        CallIncomingCoordinator.tryClaimRinging(roomCode)
+                    ) {
+                        val creatorAvatarB64 =
+                            viewModel.callParticipantProfiles.value[call.hostId]?.avatarBase64
+                                ?: (viewModel.creatorsState.value as? UiState.Success)?.data
+                                    ?.firstOrNull { it.userId == call.hostId }?.avatarBase64
+                        val callerAvatar = CallIncomingCoordinator.decodeAvatarBitmap(creatorAvatarB64)
+                        callNotificationManager.showIncomingCallNotification(call, callerAvatar)
+                        callRingtoneController.startIncomingRingtone(roomCode)
+                    }
+                } else {
+                    if (!CallIncomingCoordinator.isBackgroundServiceRunning) {
+                        callRingtoneController.stopIncomingRingtone()
+                        callNotificationManager.dismissIncomingCallNotification()
+                    }
+                }
+            }
     }
 
-    LaunchedEffect(activeCall?.roomCode, activeCall?.status, activeCall?.hostId) {
-        val call = activeCall
-        if (call != null && call.status == "ringing" && call.hostId == currentUserId) {
-            callRingtoneController.startOutgoingRingback(call.roomCode)
-        } else {
-            callRingtoneController.stopOutgoingRingback()
-        }
-        if (call != null && call.status == "active") {
-            callNotificationManager.showOngoingCallNotification(call)
-        } else {
-            callNotificationManager.dismissOngoingCallNotification()
+    LaunchedEffect(viewModel) {
+        viewModel.activeCallSession.collect { call ->
+            if (call != null && call.status == "ringing" && call.hostId == currentUserId) {
+                callRingtoneController.startOutgoingRingback(call.roomCode)
+            } else {
+                callRingtoneController.stopOutgoingRingback()
+            }
+            if (call != null && call.status == "active") {
+                callNotificationManager.showOngoingCallNotification(call)
+            } else {
+                callNotificationManager.dismissOngoingCallNotification()
+            }
         }
     }
 
@@ -443,62 +531,79 @@ private fun PulseCastMainShell(
                     peerAvatarBase64 = peerCreator?.avatarBase64,
                     peerFallbackName = peerCreator?.displayName
                 )
-            } else if (incomingCall != null) {
-                val ringingCall = incomingCall!!
-                val callerCreator = creatorsById[ringingCall.hostId]
-                IncomingCallOverlay(
-                    session = ringingCall,
-                    onAnswer = {
-                        viewModel.acceptIncomingCall(ringingCall)
-                        currentTab = PulseTab.CALLS
-                    },
-                    onDecline = {
-                        viewModel.declineIncomingCall(ringingCall)
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                    callerPhotoUrl = callerCreator?.photoUrl,
-                    callerAvatarBase64 = callerCreator?.avatarBase64
-                )
-            } else if (inspectingCreator != null) {
-                val targetCreator = inspectingCreator!!
-                val creatorVideos = remember(publicVideosState, targetCreator.userId) {
-                    (publicVideosState as? UiState.Success)?.data
-                        ?.filter { it.authorId == targetCreator.userId }
-                        .orEmpty()
+            } else {
+                val displayIncomingCall = incomingCall ?: serviceIncomingCall ?: pendingIncomingPreview
+                if (displayIncomingCall != null) {
+                    val ringingCall = displayIncomingCall
+                    val callerCreator = creatorsById[ringingCall.hostId]
+                    IncomingCallOverlay(
+                        session = ringingCall,
+                        onAnswer = {
+                            CallIncomingCoordinator.dismissCall(ringingCall.roomCode.ifBlank { ringingCall.id })
+                            CallRingtoneController.stopAllGlobal(context)
+                            callRingtoneController.stopIncomingRingtone()
+                            callNotificationManager.dismissIncomingCallNotification()
+                            CallActionBus.setIncomingPreview(null)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && context is android.app.Activity) {
+                                (context.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? KeyguardManager)
+                                    ?.requestDismissKeyguard(context, null)
+                            }
+                            viewModel.acceptIncomingCall(ringingCall)
+                            currentTab = PulseTab.CALLS
+                        },
+                        onDecline = {
+                            CallIncomingCoordinator.dismissCall(ringingCall.roomCode.ifBlank { ringingCall.id })
+                            CallRingtoneController.stopAllGlobal(context)
+                            callRingtoneController.stopIncomingRingtone()
+                            callNotificationManager.dismissIncomingCallNotification()
+                            CallActionBus.setIncomingPreview(null)
+                            viewModel.declineIncomingCall(ringingCall)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        callerPhotoUrl = callerCreator?.photoUrl,
+                        callerAvatarBase64 = callerCreator?.avatarBase64
+                    )
+                } else if (inspectingCreator != null) {
+                    val targetCreator = inspectingCreator!!
+                    val creatorVideos = remember(publicVideosState, targetCreator.userId) {
+                        (publicVideosState as? UiState.Success)?.data
+                            ?.filter { it.authorId == targetCreator.userId }
+                            .orEmpty()
+                    }
+                    CreatorProfileDialog(
+                        creator = targetCreator,
+                        isCurrentUser = targetCreator.userId == currentUserId,
+                        creatorVideos = creatorVideos,
+                        onDismiss = { viewModel.closeCreatorProfile() },
+                        onMessageClick = { peer ->
+                            viewModel.closeCreatorProfile()
+                            viewModel.startOrOpenDirectChat(peer)
+                            currentTab = PulseTab.CHATS
+                        },
+                        onAudioCallClick = { peer ->
+                            viewModel.closeCreatorProfile()
+                            viewModel.startCall("audio", targetCreator = peer)
+                            currentTab = PulseTab.CALLS
+                        },
+                        onVideoCallClick = { peer ->
+                            viewModel.closeCreatorProfile()
+                            viewModel.startCall("video", targetCreator = peer)
+                            currentTab = PulseTab.CALLS
+                        },
+                        onVideoClick = { video ->
+                            viewModel.closeCreatorProfile()
+                            viewModel.selectVideo(video.id)
+                            currentTab = PulseTab.FEED
+                        },
+                        onEditOwnProfile = {
+                            viewModel.closeCreatorProfile()
+                            currentTab = PulseTab.STUDIO
+                        },
+                        likedVideoIds = likedVideoIds,
+                        likingVideoIds = likingVideoIds,
+                        onToggleLike = { video -> viewModel.toggleVideoLike(video.id) }
+                    )
                 }
-                CreatorProfileDialog(
-                    creator = targetCreator,
-                    isCurrentUser = targetCreator.userId == currentUserId,
-                    creatorVideos = creatorVideos,
-                    onDismiss = { viewModel.closeCreatorProfile() },
-                    onMessageClick = { peer ->
-                        viewModel.closeCreatorProfile()
-                        viewModel.startOrOpenDirectChat(peer)
-                        currentTab = PulseTab.CHATS
-                    },
-                    onAudioCallClick = { peer ->
-                        viewModel.closeCreatorProfile()
-                        viewModel.startCall("audio", targetCreator = peer)
-                        currentTab = PulseTab.CALLS
-                    },
-                    onVideoCallClick = { peer ->
-                        viewModel.closeCreatorProfile()
-                        viewModel.startCall("video", targetCreator = peer)
-                        currentTab = PulseTab.CALLS
-                    },
-                    onVideoClick = { video ->
-                        viewModel.closeCreatorProfile()
-                        viewModel.selectVideo(video.id)
-                        currentTab = PulseTab.FEED
-                    },
-                    onEditOwnProfile = {
-                        viewModel.closeCreatorProfile()
-                        currentTab = PulseTab.STUDIO
-                    },
-                    likedVideoIds = likedVideoIds,
-                    likingVideoIds = likingVideoIds,
-                    onToggleLike = { video -> viewModel.toggleVideoLike(video.id) }
-                )
             }
         }
     }

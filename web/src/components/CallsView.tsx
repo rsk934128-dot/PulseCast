@@ -7,6 +7,8 @@ import {
   Download,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
   Phone,
   PhoneOff,
   Radio,
@@ -155,6 +157,7 @@ export function CallsView({
 }: CallsViewProps) {
   const [roomCodeInput, setRoomCodeInput] = useState("");
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
+  const [pendingCallTypePrompt, setPendingCallTypePrompt] = useState<"audio" | "video" | null>(null);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [micMuted, setMicMuted] = useState(false);
@@ -170,6 +173,7 @@ export function CallsView({
   const [signals, setSignals] = useState<CallSignal[]>([]);
   const [rtcStatus, setRtcStatus] = useState<RtcConnectionStatus>("waiting");
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [completedRecording, setCompletedRecording] = useState<CallRecordingResult | null>(null);
@@ -178,6 +182,7 @@ export function CallsView({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
@@ -189,6 +194,8 @@ export function CallsView({
   const activeCallRef = useRef<CallSession | null>(activeCall);
   const activePeerNameRef = useRef<string>("PulseCast Peer");
   const callActiveStartedAtRef = useRef<{ callId: string; startedAtMs: number } | null>(null);
+  const isScreenSharingRef = useRef(false);
+  isScreenSharingRef.current = isScreenSharing;
 
   const creatorsById = useMemo(() => {
     const map = new Map<string, CreatorProfile>();
@@ -289,6 +296,13 @@ export function CallsView({
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      screenStreamRef.current = null;
+    }
     if (remoteStreamRef.current) {
       remoteStreamRef.current.getTracks().forEach((t) => t.stop());
       remoteStreamRef.current = null;
@@ -296,6 +310,7 @@ export function CallsView({
     if (localVideoRef.current) localVideoRef.current.srcObject = null;
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    setIsScreenSharing(false);
     setHasRemoteVideo(false);
     setAudioPlaybackBlocked(false);
     setMediaSettledCallId(null);
@@ -489,12 +504,23 @@ export function CallsView({
 
   // Attach local & remote MediaStreams whenever video/audio elements mount or update
   useEffect(() => {
-    const localStream = localStreamRef.current;
-    if (localVideoRef.current && localStream && localStream.getVideoTracks().length > 0) {
-      if (localVideoRef.current.srcObject !== localStream) {
-        localVideoRef.current.srcObject = localStream;
+    const screenVideoTrack = screenStreamRef.current
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live");
+    const camVideoTrack = !cameraOff
+      ? localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live")
+      : undefined;
+    const activeLocalVideoTrack = screenVideoTrack || camVideoTrack || null;
+
+    if (localVideoRef.current && activeLocalVideoTrack) {
+      const currentObj = localVideoRef.current.srcObject as MediaStream | null;
+      const currentTrack = currentObj?.getVideoTracks()[0] || null;
+      if (currentTrack?.id !== activeLocalVideoTrack.id) {
+        localVideoRef.current.srcObject = new MediaStream([activeLocalVideoTrack]);
       }
       localVideoRef.current.play().catch(() => {});
+    } else if (localVideoRef.current && !activeLocalVideoTrack) {
+      localVideoRef.current.srcObject = null;
     }
 
     const remoteStream = remoteStreamRef.current;
@@ -520,7 +546,7 @@ export function CallsView({
           .catch(() => setAudioPlaybackBlocked(true));
       }
     }
-  }, [activeCall?.id, hasRemoteVideo, cameraOff, mediaReadyTick, rtcStatus]);
+  }, [activeCall?.id, hasRemoteVideo, isScreenSharing, cameraOff, mediaReadyTick, rtcStatus]);
 
   const handleTapToActivateAudio = async () => {
     setActivatingAudio(true);
@@ -646,12 +672,24 @@ export function CallsView({
 
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     const stream = localStreamRef.current;
+    const screenVideoTrack = screenStreamRef.current
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live");
+
     if (stream && stream.getTracks().length > 0) {
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
+      if (screenVideoTrack && screenStreamRef.current) {
+        pc.addTrack(screenVideoTrack, screenStreamRef.current);
+      } else {
+        stream.getVideoTracks().forEach((track) => pc.addTrack(track, stream));
+      }
     } else {
+      if (screenVideoTrack && screenStreamRef.current) {
+        pc.addTrack(screenVideoTrack, screenStreamRef.current);
+      }
       try {
         pc.addTransceiver("audio", { direction: "recvonly" });
-        if (callType !== "audio") {
+        if (callType !== "audio" && !screenVideoTrack) {
           pc.addTransceiver("video", { direction: "recvonly" });
         }
       } catch {
@@ -696,6 +734,28 @@ export function CallsView({
     pc.oniceconnectionstatechange = syncConnectionState;
     pc.onconnectionstatechange = syncConnectionState;
 
+    const syncRemoteVideoPresence = () => {
+      const hasIncomingVideoTransceiver = Array.from(peerConnectionsRef.current.values()).some((conn) =>
+        conn.getTransceivers().some(
+          (t) =>
+            t.receiver?.track?.kind === "video" &&
+            (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv") &&
+            t.receiver.track.readyState === "live" &&
+            !t.receiver.track.muted
+        )
+      );
+      if (hasIncomingVideoTransceiver) {
+        setHasRemoteVideo(true);
+      } else {
+        const hasLiveUnmutedTrack = Boolean(
+          remoteStreamRef.current
+            ?.getVideoTracks()
+            .some((t) => t.readyState === "live" && !t.muted)
+        );
+        setHasRemoteVideo(hasLiveUnmutedTrack);
+      }
+    };
+
     pc.ontrack = (event) => {
       let remoteStream = remoteStreamRef.current;
       if (!remoteStream) {
@@ -708,7 +768,19 @@ export function CallsView({
       if (event.track.kind === "audio") {
         event.track.enabled = true;
       }
-      if (event.track.kind === "video" || remoteStream.getVideoTracks().length > 0) {
+      if (event.track.kind === "video") {
+        event.track.onunmute = () => {
+          setHasRemoteVideo(true);
+          setMediaReadyTick((t) => t + 1);
+        };
+        event.track.onmute = () => {
+          syncRemoteVideoPresence();
+        };
+        event.track.onended = () => {
+          syncRemoteVideoPresence();
+        };
+        setHasRemoteVideo(true);
+      } else if (remoteStream.getVideoTracks().some((t) => t.readyState === "live")) {
         setHasRemoteVideo(true);
       }
       if (remoteVideoRef.current && remoteStream.getVideoTracks().length > 0) {
@@ -825,6 +897,14 @@ export function CallsView({
             await flushPendingCandidates(signal.senderId, pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
+            const hasIncomingVideo = Array.from(peerConnectionsRef.current.values()).some((conn) =>
+              conn.getTransceivers().some(
+                (t) =>
+                  t.receiver?.track?.kind === "video" &&
+                  (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv")
+              )
+            );
+            setHasRemoteVideo(hasIncomingVideo);
             await sendCallSignal({
               callId: callSnapshot.roomCode,
               senderId: uid,
@@ -843,6 +923,14 @@ export function CallsView({
               new RTCSessionDescription({ type: "answer", sdp: signal.sdp })
             );
             await flushPendingCandidates(signal.senderId, pc);
+            const hasIncomingVideo = Array.from(peerConnectionsRef.current.values()).some((conn) =>
+              conn.getTransceivers().some(
+                (t) =>
+                  t.receiver?.track?.kind === "video" &&
+                  (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv")
+              )
+            );
+            setHasRemoteVideo(hasIncomingVideo);
           } catch {
             // Ignore transient SDP errors
           }
@@ -900,6 +988,146 @@ export function CallsView({
     void onAnswerCall(session);
   };
 
+  const replaceOrAddLocalVideoTrack = async (nextTrack: MediaStreamTrack | null) => {
+    const callSnapshot = activeCallRef.current;
+    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+      const transceivers = pc.getTransceivers();
+      const videoTransceiver = transceivers.find(
+        (t) =>
+          t.sender?.track?.kind === "video" ||
+          t.receiver?.track?.kind === "video"
+      );
+      const videoSender =
+        videoTransceiver?.sender ||
+        pc.getSenders().find((s) => s.track?.kind === "video") ||
+        null;
+
+      let needsRenegotiation = false;
+      if (nextTrack) {
+        if (videoSender) {
+          await videoSender.replaceTrack(nextTrack).catch(() => {});
+          if (
+            videoTransceiver &&
+            videoTransceiver.direction !== "sendrecv" &&
+            videoTransceiver.direction !== "sendonly"
+          ) {
+            videoTransceiver.direction =
+              videoTransceiver.direction === "recvonly" ? "sendrecv" : "sendonly";
+            needsRenegotiation = true;
+          }
+        } else {
+          const hostStream = localStreamRef.current || screenStreamRef.current || new MediaStream([nextTrack]);
+          pc.addTrack(nextTrack, hostStream);
+          needsRenegotiation = true;
+        }
+      } else {
+        if (videoSender) {
+          await videoSender.replaceTrack(null).catch(() => {});
+        }
+        if (videoTransceiver) {
+          if (videoTransceiver.direction === "sendrecv") {
+            videoTransceiver.direction = "recvonly";
+            needsRenegotiation = true;
+          } else if (videoTransceiver.direction === "sendonly") {
+            videoTransceiver.direction = "inactive";
+            needsRenegotiation = true;
+          }
+        }
+      }
+
+      if (needsRenegotiation && callSnapshot?.status === "active") {
+        try {
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: true
+          });
+          await pc.setLocalDescription(offer);
+          await sendCallSignal({
+            callId: callSnapshot.roomCode,
+            senderId: uid,
+            recipientId: peerId,
+            type: "offer",
+            sdp: offer.sdp || ""
+          });
+        } catch {
+          // Ignore transient renegotiation failure
+        }
+      }
+    }
+    setMediaReadyTick((t) => t + 1);
+  };
+
+  const stopScreenShare = async (restoreCamera = true) => {
+    const existing = screenStreamRef.current;
+    if (existing) {
+      existing.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      screenStreamRef.current = null;
+    }
+    setIsScreenSharing(false);
+
+    if (!restoreCamera) return;
+
+    const callSnapshot = activeCallRef.current;
+    const camTrack =
+      callSnapshot && callSnapshot.callType !== "audio" && !cameraOff
+        ? localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live") || null
+        : null;
+
+    if (camTrack) {
+      camTrack.enabled = true;
+      await replaceOrAddLocalVideoTrack(camTrack);
+    } else {
+      await replaceOrAddLocalVideoTrack(null);
+    }
+  };
+
+  const handleToggleScreenShare = async () => {
+    void callAudio.activateFromGesture();
+    if (!activeCall) return;
+
+    if (isScreenSharingRef.current || screenStreamRef.current) {
+      await stopScreenShare(true);
+      onNotify("Screen sharing stopped.");
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      onNotify("Screen sharing is not supported in this browser.");
+      return;
+    }
+
+    try {
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false
+      });
+      const screenTrack = screenStream.getVideoTracks()[0];
+      if (!screenTrack) {
+        screenStream.getTracks().forEach((t) => t.stop());
+        onNotify("No video track selected for screen sharing.");
+        return;
+      }
+
+      screenTrack.onended = () => {
+        void stopScreenShare(true);
+        onNotify("Screen sharing stopped.");
+      };
+
+      screenStreamRef.current = screenStream;
+      setIsScreenSharing(true);
+      await replaceOrAddLocalVideoTrack(screenTrack);
+      onNotify("Screen sharing is active.");
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name !== "NotAllowedError" && name !== "AbortError") {
+        onNotify("Could not start screen sharing.");
+      }
+    }
+  };
+
   const handleToggleMic = () => {
     void callAudio.activateFromGesture();
     const next = !micMuted;
@@ -913,9 +1141,44 @@ export function CallsView({
     void callAudio.activateFromGesture();
     const next = !cameraOff;
     setCameraOff(next);
-    localStreamRef.current?.getVideoTracks().forEach((t) => {
-      t.enabled = !next;
-    });
+    if (!next && isScreenSharingRef.current) {
+      void stopScreenShare(false).then(async () => {
+        const camTrack = localStreamRef.current
+          ?.getVideoTracks()
+          .find((t) => t.readyState === "live");
+        if (camTrack) {
+          camTrack.enabled = true;
+          await replaceOrAddLocalVideoTrack(camTrack);
+        } else if (activeCallRef.current) {
+          await handleRetryMediaPermissions();
+        }
+      });
+      return;
+    }
+    const camTrack = localStreamRef.current
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live");
+    if (camTrack) {
+      camTrack.enabled = !next;
+    } else if (!next && activeCallRef.current) {
+      void (async () => {
+        if (!navigator.mediaDevices?.getUserMedia) return;
+        try {
+          const camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          const newCamTrack = camStream.getVideoTracks()[0];
+          if (!newCamTrack) return;
+          if (localStreamRef.current) {
+            localStreamRef.current.addTrack(newCamTrack);
+          } else {
+            localStreamRef.current = camStream;
+          }
+          await replaceOrAddLocalVideoTrack(newCamTrack);
+        } catch {
+          setCameraOff(true);
+          onNotify("Camera permission was unavailable.");
+        }
+      })();
+    }
   };
 
   const handleToggleRecording = async () => {
@@ -1184,7 +1447,9 @@ export function CallsView({
   activePeerNameRef.current = activePeerName;
   const hasVisibleVideoStage = Boolean(
     activeCall &&
-      (hasRemoteVideo || (activeCall.callType !== "audio" && !cameraOff && !mediaError))
+      (hasRemoteVideo ||
+        isScreenSharing ||
+        (activeCall.callType !== "audio" && !cameraOff && !mediaError))
   );
 
   return (
@@ -1344,6 +1609,15 @@ export function CallsView({
                     ? `CONNECTED LIVE · ${activeCall.callType.toUpperCase()}`
                     : `${rtcStatus.toUpperCase()} · ${activeCall.callType.toUpperCase()}`}
                 </span>
+                {isScreenSharing && (
+                  <span
+                    className="badge green"
+                    style={{ marginLeft: 8 }}
+                  >
+                    <MonitorUp size={13} />
+                    Sharing Screen
+                  </span>
+                )}
                 <h2 style={{ marginTop: 6 }}>{activePeerName}</h2>
                 <div style={{ color: "var(--text-secondary)", fontSize: "0.85rem", marginTop: 2 }}>
                   Room {activeCall.roomCode} · Participants:{" "}
@@ -1405,7 +1679,7 @@ export function CallsView({
                 autoPlay
                 playsInline
               />
-            ) : activeCall.callType !== "audio" && !cameraOff && !mediaError ? (
+            ) : isScreenSharing || (activeCall.callType !== "audio" && !cameraOff && !mediaError) ? (
               <video
                 ref={localVideoRef}
                 className="camera-preview"
@@ -1415,7 +1689,7 @@ export function CallsView({
               />
             ) : null}
 
-            {hasRemoteVideo && activeCall.callType !== "audio" && !cameraOff && (
+            {hasRemoteVideo && (isScreenSharing || (activeCall.callType !== "audio" && !cameraOff)) && (
               <video
                 ref={localVideoRef}
                 autoPlay
@@ -1575,6 +1849,15 @@ export function CallsView({
             )}
             <button
               type="button"
+              className={`btn ${isScreenSharing ? "btn-primary" : "btn-secondary"}`}
+              aria-pressed={isScreenSharing}
+              onClick={() => void handleToggleScreenShare()}
+            >
+              {isScreenSharing ? <MonitorOff size={17} /> : <MonitorUp size={17} />}
+              {isScreenSharing ? "Stop Sharing" : "Share Screen"}
+            </button>
+            <button
+              type="button"
               className={`btn ${isRecording ? "btn-danger" : "btn-secondary"}`}
               onClick={() => void handleToggleRecording()}
             >
@@ -1672,7 +1955,7 @@ export function CallsView({
           <p style={{ color: "var(--text-secondary)", fontSize: "0.88rem", margin: "0 0 12px" }}>
             {selectedTargetCreator
               ? `Ringing ${selectedTargetCreator.displayName} directly.`
-              : "Pick a creator to ring them directly, or launch an open room code."}
+              : "Pick a creator to ring them directly, or use Open Room (Code Only)."}
           </p>
 
           {otherCreators.length > 0 && (
@@ -1682,7 +1965,7 @@ export function CallsView({
                 className={`chip ${selectedTargetCreator === null ? "active" : ""}`}
                 onClick={() => setSelectedTargetId(null)}
               >
-                Open Room
+                Open Room (Code Only)
               </button>
               {otherCreators.map((c) => {
                 const isSelected = selectedTargetId === c.userId;
@@ -1692,7 +1975,10 @@ export function CallsView({
                     type="button"
                     className={`chip ${isSelected ? "active" : ""}`}
                     style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                    onClick={() => setSelectedTargetId(isSelected ? null : c.userId)}
+                    onClick={() => {
+                      setPendingCallTypePrompt(null);
+                      setSelectedTargetId(isSelected ? null : c.userId);
+                    }}
                   >
                     <UserAvatar
                       displayName={c.displayName}
@@ -1708,12 +1994,67 @@ export function CallsView({
             </div>
           )}
 
+          {pendingCallTypePrompt && otherCreators.length > 0 && (
+            <div
+              style={{
+                marginBottom: 14,
+                padding: 12,
+                borderRadius: 12,
+                background: "rgba(34, 211, 238, 0.1)",
+                border: "1px solid var(--border-accent)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: "0.86rem" }}>
+                Select who to ring ({pendingCallTypePrompt === "audio" ? "Audio" : "Video"}), or create an Open Room:
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {otherCreators.map((c) => (
+                  <button
+                    key={c.userId}
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const type = pendingCallTypePrompt;
+                      setPendingCallTypePrompt(null);
+                      setSelectedTargetId(c.userId);
+                      handleStartCallClick(type, c);
+                    }}
+                  >
+                    {pendingCallTypePrompt === "audio" ? <Phone size={13} /> : <Video size={13} />}
+                    Ring {c.displayName}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const type = pendingCallTypePrompt;
+                    setPendingCallTypePrompt(null);
+                    handleStartCallClick(type, null);
+                  }}
+                >
+                  Open Room (Code Only)
+                </button>
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
             <button
               type="button"
               className="btn btn-primary"
               disabled={busy}
-              onClick={() => handleStartCallClick("video", selectedTargetCreator)}
+              onClick={() => {
+                if (!selectedTargetCreator && otherCreators.length > 0) {
+                  void callAudio.activateFromGesture();
+                  setPendingCallTypePrompt("video");
+                } else {
+                  handleStartCallClick("video", selectedTargetCreator);
+                }
+              }}
             >
               <Video size={16} />
               {selectedTargetCreator ? "Call Video" : "Video Call"}
@@ -1722,7 +2063,14 @@ export function CallsView({
               type="button"
               className="btn btn-secondary"
               disabled={busy}
-              onClick={() => handleStartCallClick("audio", selectedTargetCreator)}
+              onClick={() => {
+                if (!selectedTargetCreator && otherCreators.length > 0) {
+                  void callAudio.activateFromGesture();
+                  setPendingCallTypePrompt("audio");
+                } else {
+                  handleStartCallClick("audio", selectedTargetCreator);
+                }
+              }}
             >
               <Phone size={16} />
               {selectedTargetCreator ? "Call Audio" : "Audio Call"}

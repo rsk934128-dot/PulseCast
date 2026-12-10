@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -28,6 +33,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
+import androidx.compose.material.icons.automirrored.filled.StopScreenShare
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
@@ -60,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +83,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.calls.BackgroundCallReadinessCard
 import com.example.calls.RtcConnectionState
+import com.example.calls.ScreenShareService
 import com.example.calls.WebRtcCallClient
 import com.example.data.CallSession
 import com.example.data.CallSignal
@@ -88,6 +98,7 @@ import com.example.ui.UiState
 import com.example.ui.components.UserAvatarWithStatus
 import com.example.ui.theme.EmeraldMint
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -118,8 +129,91 @@ fun CallsScreen(
     }
     var roomCodeInput by remember { mutableStateOf("") }
     var selectedTargetId by remember { mutableStateOf<String?>(null) }
+    var pendingCallTypePrompt by remember { mutableStateOf<String?>(null) }
     val selectedTargetCreator = remember(otherCreators, selectedTargetId) {
         otherCreators.firstOrNull { it.userId == selectedTargetId }
+    }
+
+    if (pendingCallTypePrompt != null) {
+        val pendingType = pendingCallTypePrompt!!
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingCallTypePrompt = null },
+            title = {
+                Text(
+                    if (pendingType == "audio") "Who do you want to call?"
+                    else "Who do you want to video call?"
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Select a person below to ring their device, or start an Open Room to share the room code manually.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    otherCreators.forEach { creator ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    pendingCallTypePrompt = null
+                                    selectedTargetId = creator.userId
+                                    viewModel.startCall(pendingType, targetCreator = creator)
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                UserAvatarWithStatus(
+                                    displayName = creator.displayName,
+                                    isOnline = com.example.data.resolveIsUserOnline(
+                                        isOnlineFlag = creator.isOnline,
+                                        lastActiveAt = creator.lastActiveAt,
+                                        updatedAt = creator.updatedAt
+                                    ),
+                                    avatarSize = 36.dp,
+                                    photoUrl = creator.photoUrl,
+                                    avatarBase64 = creator.avatarBase64
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(creator.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        "@${creator.handle}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (pendingType == "audio") Icons.Filled.Call else Icons.Filled.VideoCall,
+                                    contentDescription = "Ring ${creator.displayName}",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                FilledTonalButton(
+                    onClick = {
+                        pendingCallTypePrompt = null
+                        viewModel.startCall(pendingType, targetCreator = null)
+                    }
+                ) {
+                    Text("Open Room (Code Only)")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { pendingCallTypePrompt = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (renderActiveCallStage && activeCall != null) {
@@ -156,6 +250,9 @@ fun CallsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            item {
+                BackgroundCallReadinessCard()
+            }
             item {
                 Card(
                     shape = RoundedCornerShape(24.dp),
@@ -206,7 +303,7 @@ fun CallsScreen(
                                     text = if (selectedTargetCreator != null) {
                                         "Ringing: ${selectedTargetCreator.displayName}"
                                     } else {
-                                        "Select a person to ring (optional):"
+                                        "Select a person to ring (or Open Room for code-only):"
                                     },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (selectedTargetCreator != null) {
@@ -220,7 +317,7 @@ fun CallsScreen(
                                         androidx.compose.material3.FilterChip(
                                             selected = selectedTargetCreator == null,
                                             onClick = { selectedTargetId = null },
-                                            label = { Text("Open Room") }
+                                            label = { Text("Open Room (Code Only)") }
                                         )
                                     }
                                     items(otherCreators, key = { it.userId }) { creator ->
@@ -255,7 +352,13 @@ fun CallsScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Button(
-                                onClick = { viewModel.startCall("video", targetCreator = selectedTargetCreator) },
+                                onClick = {
+                                    if (selectedTargetCreator == null && otherCreators.isNotEmpty()) {
+                                        pendingCallTypePrompt = "video"
+                                    } else {
+                                        viewModel.startCall("video", targetCreator = selectedTargetCreator)
+                                    }
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(52.dp)
@@ -267,7 +370,13 @@ fun CallsScreen(
                                 Text(if (selectedTargetCreator != null) "Call Video" else "Video")
                             }
                             FilledTonalButton(
-                                onClick = { viewModel.startCall("audio", targetCreator = selectedTargetCreator) },
+                                onClick = {
+                                    if (selectedTargetCreator == null && otherCreators.isNotEmpty()) {
+                                        pendingCallTypePrompt = "audio"
+                                    } else {
+                                        viewModel.startCall("audio", targetCreator = selectedTargetCreator)
+                                    }
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(52.dp)
@@ -664,6 +773,7 @@ private fun ActiveCallStageContent(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
     var elapsedSec by remember(session.roomCode) { mutableLongStateOf(0L) }
     var isMuted by remember(session.roomCode) { mutableStateOf(false) }
     var isFrontCamera by remember(session.roomCode) { mutableStateOf(true) }
@@ -703,6 +813,33 @@ private fun ActiveCallStageContent(
     val localVideoTrack by rtcClient.localVideoTrack.collectAsStateWithLifecycle()
     val remoteVideoTrack by rtcClient.remoteVideoTrack.collectAsStateWithLifecycle()
     val isMediaReady by rtcClient.isMediaReady.collectAsStateWithLifecycle()
+    val isScreenSharing by rtcClient.isScreenSharing.collectAsStateWithLifecycle()
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val projectionData = result.data!!
+            coroutineScope.launch {
+                ScreenShareService.startAndAwaitForeground(context, session.roomCode)
+                val started = rtcClient.startScreenShare(projectionData)
+                if (!started) {
+                    ScreenShareService.stop(context)
+                }
+            }
+        }
+    }
+
+    val toggleScreenShare = {
+        if (isScreenSharing) {
+            rtcClient.stopScreenShare()
+        } else {
+            val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            if (manager != null) {
+                screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+            }
+        }
+    }
 
     LaunchedEffect(rtcClient, signals, isMediaReady) {
         if (isMediaReady) {
@@ -769,7 +906,7 @@ private fun ActiveCallStageContent(
                     isOverlay = false,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (isCameraEnabled && hasCameraPerm && localVideoTrack != null) {
+                if ((isScreenSharing || (isCameraEnabled && hasCameraPerm)) && localVideoTrack != null) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         tonalElevation = 6.dp,
@@ -781,7 +918,7 @@ private fun ActiveCallStageContent(
                         WebRtcVideoSurface(
                             videoTrack = localVideoTrack!!,
                             eglContext = rtcClient.eglBase!!.eglBaseContext,
-                            mirror = isFrontCamera,
+                            mirror = if (isScreenSharing) false else isFrontCamera,
                             isOverlay = true,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -789,11 +926,11 @@ private fun ActiveCallStageContent(
                 }
             }
 
-            isCameraEnabled && hasCameraPerm && localVideoTrack != null && rtcClient.eglBase != null -> {
+            (isScreenSharing || (isCameraEnabled && hasCameraPerm)) && localVideoTrack != null && rtcClient.eglBase != null -> {
                 WebRtcVideoSurface(
                     videoTrack = localVideoTrack!!,
                     eglContext = rtcClient.eglBase!!.eglBaseContext,
-                    mirror = isFrontCamera,
+                    mirror = if (isScreenSharing) false else isFrontCamera,
                     isOverlay = false,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -891,6 +1028,27 @@ private fun ActiveCallStageContent(
                         },
                         modifier = Modifier.testTag("active_call_status_label")
                     )
+                    if (isScreenSharing) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .testTag("screen_sharing_active_badge")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ScreenShare,
+                                contentDescription = null,
+                                tint = EmeraldMint,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.call_screen_share_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldMint
+                            )
+                        }
+                    }
                 }
             }
 
@@ -969,7 +1127,27 @@ private fun ActiveCallStageContent(
                     )
                 }
 
-                if (isCameraEnabled && hasCameraPerm) {
+                FilledTonalIconButton(
+                    onClick = { toggleScreenShare() },
+                    colors = if (isScreenSharing) {
+                        IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = EmeraldMint,
+                            contentColor = Color(0xFF002114)
+                        )
+                    } else {
+                        IconButtonDefaults.filledTonalIconButtonColors()
+                    },
+                    modifier = Modifier.size(48.dp).testTag("toggle_screen_share_button")
+                ) {
+                    Icon(
+                        imageVector = if (isScreenSharing) Icons.AutoMirrored.Filled.StopScreenShare else Icons.AutoMirrored.Filled.ScreenShare,
+                        contentDescription = stringResource(
+                            if (isScreenSharing) R.string.call_screen_share_stop else R.string.call_screen_share_start
+                        )
+                    )
+                }
+
+                if (isCameraEnabled && hasCameraPerm && !isScreenSharing) {
                     FilledTonalIconButton(
                         onClick = {
                             isFrontCamera = !isFrontCamera

@@ -81,6 +81,25 @@ fun IncomingCallOverlay(
         label = "ring_alpha"
     )
 
+    val outerPulseScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.38f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "outer_ring_scale"
+    )
+    val outerPulseAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.32f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "outer_ring_alpha"
+    )
+
     val callerName = session.hostName.ifBlank { "PulseCast Caller" }
     val callTypeLabel = when (session.callType) {
         "audio" -> stringResource(R.string.incoming_call_audio_label)
@@ -95,12 +114,12 @@ fun IncomingCallOverlay(
                 Brush.verticalGradient(
                     colors = listOf(
                         MaterialTheme.colorScheme.surface,
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f),
                         MaterialTheme.colorScheme.background
                     )
                 )
             )
-            .padding(horizontal = 24.dp, vertical = 40.dp)
+            .padding(horizontal = 24.dp, vertical = 24.dp)
             .testTag("incoming_call_overlay"),
         contentAlignment = Alignment.Center
     ) {
@@ -113,10 +132,11 @@ fun IncomingCallOverlay(
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(50)
+                shape = RoundedCornerShape(50),
+                tonalElevation = 4.dp
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -136,15 +156,23 @@ fun IncomingCallOverlay(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier.size(156.dp)
+                    modifier = Modifier.size(144.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(120.dp)
+                            .size(104.dp)
+                            .scale(outerPulseScale)
+                            .alpha(outerPulseAlpha)
+                            .clip(CircleShape)
+                            .background(EmeraldMint.copy(alpha = 0.65f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(106.dp)
                             .scale(pulseScale)
                             .alpha(pulseAlpha)
                             .clip(CircleShape)
@@ -153,7 +181,7 @@ fun IncomingCallOverlay(
                     UserAvatarWithStatus(
                         displayName = callerName,
                         isOnline = true,
-                        avatarSize = 104.dp,
+                        avatarSize = 96.dp,
                         isGroup = session.callType == "group",
                         photoUrl = callerPhotoUrl,
                         avatarBase64 = callerAvatarBase64,
@@ -173,18 +201,30 @@ fun IncomingCallOverlay(
                     color = MaterialTheme.colorScheme.primary,
                     textAlign = TextAlign.Center
                 )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = stringResource(R.string.incoming_call_tap_to_answer_hint),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
             }
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 16.dp),
+                    .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onDecline,
@@ -192,6 +232,7 @@ fun IncomingCallOverlay(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = Color.White
                         ),
+                        elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
                         shape = CircleShape,
                         contentPadding = PaddingValues(0.dp),
                         modifier = Modifier
@@ -201,7 +242,7 @@ fun IncomingCallOverlay(
                         Icon(
                             imageVector = Icons.Filled.CallEnd,
                             contentDescription = stringResource(R.string.incoming_call_decline),
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                     Text(
@@ -213,33 +254,44 @@ fun IncomingCallOverlay(
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(
-                        onClick = onAnswer,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = EmeraldMint,
-                            contentColor = Color(0xFF002114)
-                        ),
-                        shape = CircleShape,
-                        contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier
-                            .size(72.dp)
-                            .testTag("incoming_call_accept_button")
-                    ) {
-                        Icon(
-                            imageVector = when (session.callType) {
-                                "video" -> Icons.Filled.VideoCall
-                                "group" -> Icons.Filled.Groups
-                                else -> Icons.Filled.Call
-                            },
-                            contentDescription = stringResource(R.string.incoming_call_answer),
-                            modifier = Modifier.size(32.dp)
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(72.dp)
+                                .scale(1f + (pulseScale - 1f) * 0.55f)
+                                .alpha(pulseAlpha * 0.8f)
+                                .clip(CircleShape)
+                                .background(EmeraldMint)
                         )
+                        Button(
+                            onClick = onAnswer,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldMint,
+                                contentColor = Color(0xFF002114)
+                            ),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp),
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier
+                                .size(72.dp)
+                                .testTag("incoming_call_accept_button")
+                        ) {
+                            Icon(
+                                imageVector = when (session.callType) {
+                                    "video" -> Icons.Filled.VideoCall
+                                    "group" -> Icons.Filled.Groups
+                                    else -> Icons.Filled.Call
+                                },
+                                contentDescription = stringResource(R.string.incoming_call_answer),
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
                     }
                     Text(
                         text = stringResource(R.string.incoming_call_answer),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onBackground
                     )
                 }

@@ -5,6 +5,8 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.calls.CallActionBus
+import com.example.calls.CallIncomingCoordinator
 import com.example.calls.CallNotificationAction
 import com.example.data.AdminRecord
 import com.example.data.CallSession
@@ -128,7 +130,7 @@ class PulseCastViewModel(
         repository.observeCallSessions(currentUserId)
             .map<List<CallSession>, UiState<List<CallSession>>> { UiState.Success(it) }
             .catch { error -> emit(UiState.Error(unwrapError(error, "Failed to load call logs"))) }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
 
     val userAccountState: StateFlow<UserAccount?> =
         repository.observeUserAccount(currentUserId)
@@ -136,7 +138,7 @@ class PulseCastViewModel(
                 unwrapError(error, "Error observing account")
                 emit(null)
             }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val inspectingCreator: StateFlow<CreatorProfile?> =
         combine(
@@ -219,7 +221,7 @@ class PulseCastViewModel(
         _activeCallId.flatMapLatest { callId ->
             if (callId.isNullOrBlank()) flowOf(null)
             else repository.observeCallSession(callId).catch { emit(null) }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val activeCallSignals: StateFlow<List<CallSignal>> =
         _activeCallId.flatMapLatest { callId ->
@@ -228,16 +230,17 @@ class PulseCastViewModel(
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     val incomingCallSession: StateFlow<CallSession?> =
-        combine(callsState, _activeCallId, _dismissedIncomingCallIds) { state, activeId, dismissed ->
-            if (!activeId.isNullOrBlank()) return@combine null
+        combine(callsState, _activeCallId, _dismissedIncomingCallIds, userAccountState) { state, activeId, dismissed, account ->
+            val accountServerMs = (account?.lastActiveAt ?: account?.updatedAt)?.toDate()?.time
+            CallIncomingCoordinator.updateServerClockOffset(accountServerMs)
             val sessions = (state as? UiState.Success)?.data.orEmpty()
-            val nowMs = System.currentTimeMillis()
-            sessions.firstOrNull { session ->
-                session.isFreshRingingForUser(currentUserId, nowMs) &&
-                    session.id !in dismissed &&
-                    session.roomCode !in dismissed
-            }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+            CallIncomingCoordinator.selectFreshIncomingCall(
+                sessions = sessions,
+                currentUserId = currentUserId,
+                activeCallId = activeId,
+                uiDismissedIds = dismissed
+            )
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val callParticipantProfiles: StateFlow<Map<String, CreatorProfile>> =
         combine(activeCallSession, incomingCallSession, callsState) { active, incoming, state ->
@@ -331,6 +334,11 @@ class PulseCastViewModel(
                 lastActivitySyncMs = System.currentTimeMillis()
             }.onFailure {
                 Log.w(TAG, "Profile bootstrap failed: ${it.message}")
+            }
+        }
+        viewModelScope.launch {
+            _activeCallId.collect { id ->
+                CallIncomingCoordinator.currentActiveCallRoomCode = id
             }
         }
         viewModelScope.launch {
@@ -787,8 +795,11 @@ class PulseCastViewModel(
             _snackbarEvents.tryEmit("Enter a room code to join")
             return
         }
+        val normalized = normalizeRoomCode(roomCode)
+        CallIncomingCoordinator.dismissCall(normalized)
+        CallActionBus.setIncomingPreview(null)
         viewModelScope.launch {
-            repository.joinCallSession(roomCode, currentUserId, currentUserName)
+            repository.joinCallSession(normalized, currentUserId, currentUserName)
                 .onSuccess { session ->
                     _activeCallId.value = session.roomCode
                 }
@@ -799,9 +810,11 @@ class PulseCastViewModel(
     }
 
     fun acceptIncomingCall(session: CallSession) {
-        val code = session.roomCode.ifBlank { session.id }
+        val code = normalizeRoomCode(session.roomCode.ifBlank { session.id })
         if (code.isBlank()) return
-        _dismissedIncomingCallIds.value = _dismissedIncomingCallIds.value + session.id + code
+        CallIncomingCoordinator.dismissCall(code)
+        CallActionBus.setIncomingPreview(null)
+        _dismissedIncomingCallIds.value = _dismissedIncomingCallIds.value + session.id + session.roomCode + code
         recordRecentActivity(force = true)
         _activeCallId.value = code
         viewModelScope.launch {
@@ -819,8 +832,10 @@ class PulseCastViewModel(
     }
 
     fun declineIncomingCall(session: CallSession) {
-        val code = session.roomCode.ifBlank { session.id }
-        _dismissedIncomingCallIds.value = _dismissedIncomingCallIds.value + session.id + code
+        val code = normalizeRoomCode(session.roomCode.ifBlank { session.id })
+        CallIncomingCoordinator.dismissCall(code)
+        CallActionBus.setIncomingPreview(null)
+        _dismissedIncomingCallIds.value = _dismissedIncomingCallIds.value + session.id + session.roomCode + code
         if (code.isBlank()) return
         viewModelScope.launch {
             repository.declineCallSession(code)
@@ -829,6 +844,9 @@ class PulseCastViewModel(
                 }
         }
     }
+
+    private fun normalizeRoomCode(raw: String): String =
+        CallIncomingCoordinator.normalizeRoomCode(raw)
 
     fun handleCallNotificationAction(action: CallNotificationAction) {
         val matching = (callsState.value as? UiState.Success)?.data

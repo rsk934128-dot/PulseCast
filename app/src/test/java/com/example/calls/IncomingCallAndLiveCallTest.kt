@@ -168,8 +168,107 @@ class IncomingCallAndLiveCallTest {
         composeRule.onNodeWithTag("toggle_mute_button").assertIsDisplayed()
         composeRule.onNodeWithTag("toggle_speaker_button").assertIsDisplayed()
         composeRule.onNodeWithTag("toggle_camera_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("toggle_screen_share_button").assertIsDisplayed()
         composeRule.onNodeWithTag("end_call_button").performClick()
 
         assertNotNull(endedWithDuration)
+    }
+
+    @Test
+    fun callIncomingCoordinator_selectsFreshCallAndRespectsDismissalAndActiveRoom() {
+        val nowMs = 1_750_000_000_000L
+        val freshTimestamp = Timestamp(Date(nowMs - 4_000L))
+        val session = CallSession(
+            id = "PULSE-4411",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-4411",
+            callType = "video",
+            status = "ringing",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            createdAt = freshTimestamp,
+            updatedAt = freshTimestamp
+        )
+
+        CallIncomingCoordinator.clearDismissed()
+        CallIncomingCoordinator.currentActiveCallRoomCode = null
+
+        val selected = CallIncomingCoordinator.selectFreshIncomingCall(
+            sessions = listOf(session),
+            currentUserId = "uid_bob",
+            nowMs = nowMs
+        )
+        assertNotNull(selected)
+        assertEquals("PULSE-4411", selected?.roomCode)
+
+        CallIncomingCoordinator.dismissCall("PULSE-4411")
+        val afterDismiss = CallIncomingCoordinator.selectFreshIncomingCall(
+            sessions = listOf(session),
+            currentUserId = "uid_bob",
+            nowMs = nowMs
+        )
+        assertEquals(null, afterDismiss)
+
+        CallIncomingCoordinator.clearDismissed()
+        CallIncomingCoordinator.currentActiveCallRoomCode = "PULSE-4411"
+        val whileInRoom = CallIncomingCoordinator.selectFreshIncomingCall(
+            sessions = listOf(session),
+            currentUserId = "uid_bob",
+            nowMs = nowMs
+        )
+        assertEquals(null, whileInRoom)
+        CallIncomingCoordinator.currentActiveCallRoomCode = null
+    }
+
+    @Test
+    fun callNotificationManager_buildsAvailabilityNotificationAndRendersCallerAvatar() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        val notificationManager = CallNotificationManager(app)
+        val systemNm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = shadowOf(systemNm)
+
+        val availabilityNotification = notificationManager.buildAvailabilityNotification()
+        assertNotNull(availabilityNotification)
+        assertNotNull(systemNm.getNotificationChannel(CallNotificationManager.AVAILABILITY_CHANNEL_ID))
+
+        val avatar = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        val session = CallSession(
+            id = "PULSE-8822",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-8822",
+            callType = "video",
+            status = "ringing",
+            participantIds = listOf("uid_alice", "uid_bob")
+        )
+        notificationManager.showIncomingCallNotification(session, callerAvatar = avatar)
+        assertEquals(1, shadowNm.allNotifications.size)
+        val posted = shadowNm.allNotifications.first()
+        assertEquals(2, posted.actions.size)
+        notificationManager.dismissIncomingCallNotification()
+    }
+
+    @Test
+    fun callIncomingCoordinator_persistsSignedInSessionPrefsAndReconnectNotification() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        CallIncomingCoordinator.setSessionPrefs(app, "uid_bob", alertsEnabled = true)
+        assertEquals("uid_bob", CallIncomingCoordinator.getPersistedSignedInUid(app))
+        assertTrue(CallIncomingCoordinator.isPersistedAlertsEnabled(app))
+
+        val notificationManager = CallNotificationManager(app)
+        val systemNm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = shadowOf(systemNm)
+        notificationManager.showReconnectCallsPromptNotification()
+        assertEquals(1, shadowNm.allNotifications.size)
+        notificationManager.dismissReconnectCallsPromptNotification()
+        assertEquals(0, shadowNm.allNotifications.size)
+
+        CallIncomingCoordinator.setSessionPrefs(app, null, alertsEnabled = false)
+        assertEquals(null, CallIncomingCoordinator.getPersistedSignedInUid(app))
+        assertFalse(CallIncomingCoordinator.isPersistedAlertsEnabled(app))
     }
 }

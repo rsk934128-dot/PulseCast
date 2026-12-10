@@ -2,11 +2,13 @@ package com.example.calls
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.projection.MediaProjection
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -29,13 +31,16 @@ import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
+import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -78,6 +83,9 @@ class WebRtcCallClient(
     private val _isMediaReady = MutableStateFlow(false)
     val isMediaReady: StateFlow<Boolean> = _isMediaReady.asStateFlow()
 
+    private val _isScreenSharing = MutableStateFlow(false)
+    val isScreenSharing: StateFlow<Boolean> = _isScreenSharing.asStateFlow()
+
     var eglBase: EglBase? = null
         private set
 
@@ -88,6 +96,12 @@ class WebRtcCallClient(
     private var videoCapturer: CameraVideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var localVideoSource: VideoSource? = null
+    private var cameraVideoTrack: VideoTrack? = null
+
+    private var screenCapturer: VideoCapturer? = null
+    private var screenSurfaceTextureHelper: SurfaceTextureHelper? = null
+    private var screenVideoSource: VideoSource? = null
+    private var screenVideoTrack: VideoTrack? = null
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val pendingIceCandidates = ConcurrentHashMap<String, MutableList<IceCandidate>>()
@@ -115,40 +129,24 @@ class WebRtcCallClient(
         if (!hasMic) return
 
         val ready = runCatching {
-            ensureNativeInitialized(appContext)
-            configureAudioRouting(initialVideoEnabled)
+            ensurePeerConnectionFactoryReady()
+            val factory = peerConnectionFactory ?: return
+            val egl = eglBase ?: return
 
-            val egl = EglBase.create()
-            eglBase = egl
-
-            val adm = JavaAudioDeviceModule.builder(appContext)
-                .setUseHardwareAcousticEchoCanceler(true)
-                .setUseHardwareNoiseSuppressor(true)
-                .createAudioDeviceModule()
-            audioDeviceModule = adm
-
-            val factory = PeerConnectionFactory.builder()
-                .setOptions(PeerConnectionFactory.Options())
-                .setAudioDeviceModule(adm)
-                .setVideoEncoderFactory(
-                    DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
-                )
-                .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
-                .createPeerConnectionFactory()
-            peerConnectionFactory = factory
-
-            val audioConstraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            }
-            localAudioSource = factory.createAudioSource(audioConstraints)
-            localAudioTrack = factory.createAudioTrack("pulsecast_audio_$selfUid", localAudioSource)?.apply {
-                setEnabled(!isMuted)
+            if (localAudioTrack == null) {
+                val audioConstraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                }
+                localAudioSource = factory.createAudioSource(audioConstraints)
+                localAudioTrack = factory.createAudioTrack("pulsecast_audio_$selfUid", localAudioSource)?.apply {
+                    setEnabled(!isMuted)
+                }
             }
 
-            if (isVideoEnabled) {
+            if (isVideoEnabled && !_isScreenSharing.value) {
                 startLocalVideoCaptureIfPermitted(factory, egl)
             }
 
@@ -163,14 +161,53 @@ class WebRtcCallClient(
         _isMediaReady.value = ready
     }
 
+    private fun ensurePeerConnectionFactoryReady(): Boolean {
+        if (isDisposed) return false
+        if (peerConnectionFactory != null && eglBase != null) return true
+        return runCatching {
+            ensureNativeInitialized(appContext)
+            if (audioManager == null) {
+                configureAudioRouting(initialVideoEnabled)
+            }
+
+            val egl = eglBase ?: EglBase.create().also { eglBase = it }
+            val adm = audioDeviceModule ?: JavaAudioDeviceModule.builder(appContext)
+                .setUseHardwareAcousticEchoCanceler(true)
+                .setUseHardwareNoiseSuppressor(true)
+                .createAudioDeviceModule()
+                .also { audioDeviceModule = it }
+
+            if (peerConnectionFactory == null) {
+                peerConnectionFactory = PeerConnectionFactory.builder()
+                    .setOptions(PeerConnectionFactory.Options())
+                    .setAudioDeviceModule(adm)
+                    .setVideoEncoderFactory(
+                        DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+                    )
+                    .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+                    .createPeerConnectionFactory()
+            }
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "WebRTC factory initialization failed: ${error.message}")
+            false
+        }
+    }
+
     private fun startLocalVideoCaptureIfPermitted(factory: PeerConnectionFactory, egl: EglBase) {
         val hasCamera = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasCamera) return
-        if (_localVideoTrack.value != null) {
-            _localVideoTrack.value?.setEnabled(true)
+        val existingCameraTrack = cameraVideoTrack
+        if (existingCameraTrack != null) {
+            existingCameraTrack.setEnabled(isVideoEnabled)
+            runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+            if (!_isScreenSharing.value) {
+                _localVideoTrack.value = existingCameraTrack
+                attachOrReplaceLocalVideoTrack(existingCameraTrack)
+            }
             return
         }
 
@@ -190,13 +227,164 @@ class WebRtcCallClient(
             videoCapturer = capturer
             surfaceTextureHelper = texHelper
             localVideoSource = videoSource
-            _localVideoTrack.value = track
-
-            peerConnections.values.forEach { pc ->
-                runCatching { pc.addTrack(track, listOf("pulsecast_stream_$selfUid")) }
+            cameraVideoTrack = track
+            if (!_isScreenSharing.value) {
+                _localVideoTrack.value = track
+                attachOrReplaceLocalVideoTrack(track)
             }
         }.onFailure {
             Log.w(TAG, "Could not start WebRTC camera capture: ${it.message}")
+        }
+    }
+
+    fun startScreenShare(permissionResultData: Intent): Boolean {
+        if (isDisposed) return false
+        if (!ensurePeerConnectionFactoryReady()) return false
+        val factory = peerConnectionFactory ?: return false
+        val egl = eglBase ?: return false
+
+        releaseScreenResources()
+
+        runCatching { videoCapturer?.stopCapture() }
+        cameraVideoTrack?.setEnabled(false)
+
+        return runCatching {
+            val projectionCallback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    scope.launch {
+                        stopScreenShare()
+                    }
+                }
+            }
+            val capturer = ScreenCapturerAndroid(permissionResultData, projectionCallback)
+            val metrics = appContext.resources.displayMetrics
+            val rawW = metrics.widthPixels.coerceAtLeast(360)
+            val rawH = metrics.heightPixels.coerceAtLeast(640)
+            val scale = minOf(1f, 1280f / maxOf(rawW, rawH).toFloat())
+            val captureW = ((rawW * scale).toInt() and 0xFFFE).coerceAtLeast(320)
+            val captureH = ((rawH * scale).toInt() and 0xFFFE).coerceAtLeast(320)
+
+            val texHelper = SurfaceTextureHelper.create("PulseCastScreenThread", egl.eglBaseContext)
+            val videoSource = factory.createVideoSource(capturer.isScreencast)
+            capturer.initialize(texHelper, appContext, videoSource.capturerObserver)
+            capturer.startCapture(captureW, captureH, 15)
+
+            val track = factory.createVideoTrack("pulsecast_screen_$selfUid", videoSource).apply {
+                setEnabled(true)
+            }
+
+            screenCapturer = capturer
+            screenSurfaceTextureHelper = texHelper
+            screenVideoSource = videoSource
+            screenVideoTrack = track
+            _isScreenSharing.value = true
+            _localVideoTrack.value = track
+            isInitialized = true
+            _isMediaReady.value = true
+
+            attachOrReplaceLocalVideoTrack(track)
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "Could not start WebRTC screen share: ${error.message}")
+            releaseScreenResources()
+            _isScreenSharing.value = false
+            ScreenShareService.stop(appContext)
+            if (isVideoEnabled) {
+                cameraVideoTrack?.let {
+                    it.setEnabled(true)
+                    runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                    _localVideoTrack.value = it
+                }
+            } else {
+                _localVideoTrack.value = null
+            }
+            false
+        }
+    }
+
+    fun stopScreenShare() {
+        val wasSharing = _isScreenSharing.value || screenCapturer != null || screenVideoTrack != null
+        _isScreenSharing.value = false
+        releaseScreenResources()
+        ScreenShareService.stop(appContext)
+        if (!wasSharing || isDisposed) return
+
+        val factory = peerConnectionFactory
+        val egl = eglBase
+        if (isVideoEnabled && factory != null && egl != null) {
+            if (cameraVideoTrack != null) {
+                cameraVideoTrack?.setEnabled(true)
+                runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                _localVideoTrack.value = cameraVideoTrack
+                attachOrReplaceLocalVideoTrack(cameraVideoTrack)
+            } else {
+                startLocalVideoCaptureIfPermitted(factory, egl)
+            }
+        } else {
+            _localVideoTrack.value = null
+            attachOrReplaceLocalVideoTrack(null)
+        }
+    }
+
+    private fun releaseScreenResources() {
+        runCatching { screenVideoTrack?.setEnabled(false) }
+        runCatching { screenCapturer?.stopCapture() }
+        runCatching { screenCapturer?.dispose() }
+        screenCapturer = null
+
+        runCatching { screenVideoSource?.dispose() }
+        screenVideoSource = null
+
+        runCatching { screenSurfaceTextureHelper?.dispose() }
+        screenSurfaceTextureHelper = null
+
+        runCatching { screenVideoTrack?.dispose() }
+        screenVideoTrack = null
+    }
+
+    private fun attachOrReplaceLocalVideoTrack(track: VideoTrack?) {
+        val streamId = "pulsecast_stream_$selfUid"
+        peerConnections.forEach { (peerId, pc) ->
+            val videoTransceiver = runCatching {
+                pc.transceivers.firstOrNull {
+                    it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+                }
+            }.getOrNull()
+
+            if (track != null) {
+                if (videoTransceiver != null) {
+                    runCatching { videoTransceiver.sender.setTrack(track, false) }
+                    val currentDir = videoTransceiver.direction
+                    if (currentDir != RtpTransceiver.RtpTransceiverDirection.SEND_RECV &&
+                        currentDir != RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                    ) {
+                        val nextDir = if (currentDir == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY) {
+                            RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                        } else {
+                            RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                        }
+                        runCatching { videoTransceiver.direction = nextDir }
+                        createAndSendOffer(peerId, pc)
+                    }
+                } else {
+                    runCatching { pc.addTrack(track, listOf(streamId)) }
+                    createAndSendOffer(peerId, pc)
+                }
+            } else if (videoTransceiver != null) {
+                runCatching { videoTransceiver.sender.setTrack(null, false) }
+                val currentDir = videoTransceiver.direction
+                if (currentDir == RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+                    runCatching {
+                        videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
+                    }
+                    createAndSendOffer(peerId, pc)
+                } else if (currentDir == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY) {
+                    runCatching {
+                        videoTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.INACTIVE
+                    }
+                    createAndSendOffer(peerId, pc)
+                }
+            }
         }
     }
 
@@ -250,6 +438,7 @@ class WebRtcCallClient(
                                     if (answerDesc == null || isDisposed) return
                                     pc.setLocalDescription(object : SimpleSdpObserver("setLocalAnswer") {
                                         override fun onSetSuccess() {
+                                            refreshRemoteVideoTrack()
                                             scope.launch {
                                                 onSendSignal(
                                                     signal.senderId,
@@ -271,10 +460,12 @@ class WebRtcCallClient(
                 "answer" -> {
                     val sdp = signal.sdp ?: continue
                     val pc = peerConnections[signal.senderId] ?: continue
+                    if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) continue
                     val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
                     pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteAnswer") {
                         override fun onSetSuccess() {
                             flushPendingCandidates(signal.senderId, pc)
+                            refreshRemoteVideoTrack()
                         }
                     }, answerDesc)
                 }
@@ -425,11 +616,40 @@ class WebRtcCallClient(
         applySpeakerRouting(enabled)
     }
 
+    private fun refreshRemoteVideoTrack() {
+        val activeTrack = peerConnections.values
+            .flatMap { pc -> runCatching { pc.transceivers }.getOrDefault(emptyList()) }
+            .firstOrNull { transceiver ->
+                transceiver.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO &&
+                    (transceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY ||
+                        transceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
+            }
+            ?.receiver
+            ?.track() as? VideoTrack
+        _remoteVideoTrack.value = activeTrack
+    }
+
     fun setCameraEnabled(enabled: Boolean) {
         isVideoEnabled = enabled
-        val track = _localVideoTrack.value
+        if (_isScreenSharing.value) {
+            if (enabled) {
+                stopScreenShare()
+            } else {
+                runCatching { cameraVideoTrack?.setEnabled(false) }
+            }
+            return
+        }
+        val track = cameraVideoTrack
         if (track != null) {
             runCatching { track.setEnabled(enabled) }
+            if (enabled) {
+                runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                _localVideoTrack.value = track
+                attachOrReplaceLocalVideoTrack(track)
+            } else {
+                runCatching { videoCapturer?.stopCapture() }
+                _localVideoTrack.value = null
+            }
         } else if (enabled && isInitialized) {
             val factory = peerConnectionFactory
             val egl = eglBase
@@ -440,6 +660,7 @@ class WebRtcCallClient(
     }
 
     fun switchCamera() {
+        if (_isScreenSharing.value) return
         runCatching { videoCapturer?.switchCamera(null) }
     }
 
@@ -500,7 +721,11 @@ class WebRtcCallClient(
 
         _remoteVideoTrack.value = null
         _localVideoTrack.value = null
+        _isScreenSharing.value = false
         _isMediaReady.value = false
+
+        releaseScreenResources()
+        ScreenShareService.stop(appContext)
 
         peerConnections.values.forEach { pc ->
             runCatching { pc.close() }
@@ -512,6 +737,9 @@ class WebRtcCallClient(
         runCatching { videoCapturer?.stopCapture() }
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
+
+        runCatching { cameraVideoTrack?.dispose() }
+        cameraVideoTrack = null
 
         runCatching { localVideoSource?.dispose() }
         localVideoSource = null

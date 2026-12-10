@@ -133,7 +133,8 @@ class WebCallAudioController {
   private listeners = new Set<BlockedListener>();
   private suspendedAfterAttemptListeners = new Set<SuspendedAfterAttemptListener>();
   private uiStateListeners = new Set<UiStateListener>();
-  private gestureListenersInstalled = false;
+  private gestureInstallCount = 0;
+  private gestureCleanupFn: (() => void) | null = null;
   private mediaElements = new Set<HTMLMediaElement>();
   private inFlightActivation: Promise<boolean> | null = null;
   private activationGeneration = 0;
@@ -647,55 +648,67 @@ class WebCallAudioController {
   }
 
   installGestureUnlock(): () => void {
-    if (typeof window === "undefined" || this.gestureListenersInstalled) {
+    if (typeof window === "undefined") {
       return () => {};
     }
-    this.gestureListenersInstalled = true;
 
-    const handleGesture = () => {
-      this.hasInitialInteraction = true;
-      const wasBlocked = this.blocked || !this.ctx || this.ctx.state !== "running";
-      if (this.ctx?.state === "suspended") {
-        this.startSuspendedStatePolling();
-      }
-      void this.activateWithRetry({ fromUserGesture: true, maxRetries: 2 }).then((ok) => {
-        if (!ok || !wasBlocked) return;
-        if (this.activeIncomingCallId) {
-          this.playIncomingRingBurst(this.activeIncomingCallId);
-        } else if (this.activeRingbackCallId) {
-          this.playDualTone(440, 480, 1050, 0.08);
-        }
-      });
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible" && this.ctx?.state === "suspended") {
-        if (this.hasInitialInteraction) {
+    this.gestureInstallCount += 1;
+    if (!this.gestureCleanupFn) {
+      const handleGesture = () => {
+        this.hasInitialInteraction = true;
+        const wasBlocked = this.blocked || !this.ctx || this.ctx.state !== "running";
+        if (this.ctx?.state === "suspended") {
           this.startSuspendedStatePolling();
         }
-        void this.activateWithRetry({ fromUserGesture: false, maxRetries: 2 });
-      }
-    };
+        void this.activateWithRetry({ fromUserGesture: true, maxRetries: 2 }).then((ok) => {
+          if (!ok || !wasBlocked) return;
+          if (this.activeIncomingCallId) {
+            this.playIncomingRingBurst(this.activeIncomingCallId);
+          } else if (this.activeRingbackCallId) {
+            this.playDualTone(440, 480, 1050, 0.08);
+          }
+        });
+      };
 
-    const events: Array<keyof WindowEventMap> = [
-      "pointerdown",
-      "touchstart",
-      "touchend",
-      "click",
-      "keydown"
-    ];
-    events.forEach((evt) =>
-      window.addEventListener(evt, handleGesture, { capture: true, passive: true })
-    );
-    document.addEventListener("visibilitychange", handleVisibility);
+      const handleVisibility = () => {
+        if (document.visibilityState === "visible" && this.ctx?.state === "suspended") {
+          if (this.hasInitialInteraction) {
+            this.startSuspendedStatePolling();
+          }
+          void this.activateWithRetry({ fromUserGesture: false, maxRetries: 2 });
+        }
+      };
 
-    return () => {
+      const events: Array<keyof WindowEventMap> = [
+        "pointerdown",
+        "touchstart",
+        "touchend",
+        "click",
+        "keydown"
+      ];
       events.forEach((evt) =>
-        window.removeEventListener(evt, handleGesture, { capture: true })
+        window.addEventListener(evt, handleGesture, { capture: true, passive: true })
       );
-      document.removeEventListener("visibilitychange", handleVisibility);
-      this.stopSuspendedStatePolling();
-      this.gestureListenersInstalled = false;
+      document.addEventListener("visibilitychange", handleVisibility);
+
+      this.gestureCleanupFn = () => {
+        events.forEach((evt) =>
+          window.removeEventListener(evt, handleGesture, { capture: true })
+        );
+        document.removeEventListener("visibilitychange", handleVisibility);
+        this.stopSuspendedStatePolling();
+        this.gestureCleanupFn = null;
+      };
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.gestureInstallCount = Math.max(0, this.gestureInstallCount - 1);
+      if (this.gestureInstallCount === 0) {
+        this.gestureCleanupFn?.();
+      }
     };
   }
 

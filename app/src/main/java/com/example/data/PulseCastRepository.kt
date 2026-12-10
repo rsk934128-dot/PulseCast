@@ -1125,8 +1125,13 @@ class PulseCastRepository(
             val session = snap.toObject(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?: throw IllegalStateException("No active call room found for $normalized")
             require(session.status != "ended") { "This call session has already ended." }
-            val updatedIds = (session.participantIds + uid).distinct().take(12)
-            val updatedNames = ((session.participantNames ?: emptyList()) + userName.trim().ifBlank { "Guest" }).distinct().take(12)
+            val updatedIds = if (uid in session.participantIds) {
+                session.participantIds.distinct().take(12)
+            } else {
+                (session.participantIds.distinct().take(11) + uid)
+            }
+            val safeUserName = userName.trim().ifBlank { "Guest" }.take(60)
+            val updatedNames = ((session.participantNames ?: emptyList()) + safeUserName).distinct().take(12)
             docRef.update(
                 mapOf(
                     "participantIds" to updatedIds,

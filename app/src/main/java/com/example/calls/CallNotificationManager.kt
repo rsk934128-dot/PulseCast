@@ -1,10 +1,12 @@
 package com.example.calls
 
 import android.Manifest
+import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.RingtoneManager
@@ -14,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.CallSession
@@ -60,9 +63,21 @@ class CallNotificationManager(private val context: Context) {
             .setVibrationEnabled(false)
             .build()
 
+        val availabilityChannel = NotificationChannelCompat.Builder(
+            AVAILABILITY_CHANNEL_ID,
+            NotificationManagerCompat.IMPORTANCE_MIN
+        )
+            .setName(appContext.getString(R.string.call_channel_availability_name))
+            .setDescription(appContext.getString(R.string.call_channel_availability_desc))
+            .setSound(null, null)
+            .setVibrationEnabled(false)
+            .setShowBadge(false)
+            .build()
+
         runCatching {
             notificationManager.createNotificationChannel(incomingChannel)
             notificationManager.createNotificationChannel(ongoingChannel)
+            notificationManager.createNotificationChannel(availabilityChannel)
         }
     }
 
@@ -74,14 +89,84 @@ class CallNotificationManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun showIncomingCallNotification(session: CallSession) {
+    fun canUseFullScreenCallIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val sysNm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        return sysNm?.canUseFullScreenIntent() ?: true
+    }
+
+    fun showReconnectCallsPromptNotification() {
+        ensureChannels()
+        if (!hasNotificationPermission()) return
+        val contentIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            appContext,
+            REQUEST_RECONNECT,
+            contentIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(appContext, AVAILABILITY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_call_notification)
+            .setContentTitle(appContext.getString(R.string.call_reconnect_prompt_title))
+            .setContentText(appContext.getString(R.string.call_reconnect_prompt_text))
+            .setAutoCancel(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pendingIntent)
+            .build()
+        runCatching {
+            notificationManager.notify(RECONNECT_NOTIFICATION_ID, notification)
+        }
+    }
+
+    fun dismissReconnectCallsPromptNotification() {
+        runCatching { notificationManager.cancel(RECONNECT_NOTIFICATION_ID) }
+    }
+
+    fun buildAvailabilityNotification(): Notification {
+        ensureChannels()
+        val contentIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            appContext,
+            REQUEST_AVAILABILITY,
+            contentIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(appContext, AVAILABILITY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_call_notification)
+            .setContentTitle(appContext.getString(R.string.call_availability_notification_title))
+            .setContentText(appContext.getString(R.string.call_availability_notification_text))
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(contentPendingIntent)
+            .build()
+    }
+
+    fun showIncomingCallNotification(
+        session: CallSession,
+        callerAvatar: Bitmap? = null
+    ) {
         ensureChannels()
         if (!hasNotificationPermission()) return
 
         val callerName = session.hostName.ifBlank { "PulseCast Caller" }
+        val roomCode = session.roomCode.ifBlank { session.id }
         val caller = Person.Builder()
             .setName(callerName)
             .setImportant(true)
+            .apply {
+                if (callerAvatar != null) {
+                    setIcon(IconCompat.createWithBitmap(callerAvatar))
+                }
+            }
             .build()
 
         val callSubtitle = when (session.callType) {
@@ -91,8 +176,13 @@ class CallNotificationManager(private val context: Context) {
         }
 
         val fullScreenIntent = Intent(appContext, MainActivity::class.java).apply {
+            action = CallActionReceiver.ACTION_SHOW_INCOMING_CALL
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, session.roomCode)
+            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, roomCode)
+            putExtra(CallActionReceiver.EXTRA_CALLER_NAME, callerName)
+            putExtra(CallActionReceiver.EXTRA_CALL_TYPE, session.callType)
+            putExtra(CallActionReceiver.EXTRA_HOST_ID, session.hostId)
+            putExtra(CallActionReceiver.EXTRA_CALL_ACTION, CallActionReceiver.ACTION_SHOW_INCOMING_CALL)
         }
         val contentPendingIntent = PendingIntent.getActivity(
             appContext,
@@ -104,7 +194,10 @@ class CallNotificationManager(private val context: Context) {
         val answerIntent = Intent(appContext, MainActivity::class.java).apply {
             action = CallActionReceiver.ACTION_ANSWER_CALL
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, session.roomCode)
+            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, roomCode)
+            putExtra(CallActionReceiver.EXTRA_CALLER_NAME, callerName)
+            putExtra(CallActionReceiver.EXTRA_CALL_TYPE, session.callType)
+            putExtra(CallActionReceiver.EXTRA_HOST_ID, session.hostId)
             putExtra(CallActionReceiver.EXTRA_CALL_ACTION, CallActionReceiver.ACTION_ANSWER_CALL)
         }
         val answerPendingIntent = PendingIntent.getActivity(
@@ -116,7 +209,7 @@ class CallNotificationManager(private val context: Context) {
 
         val declineIntent = Intent(appContext, CallActionReceiver::class.java).apply {
             action = CallActionReceiver.ACTION_DECLINE_CALL
-            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, session.roomCode)
+            putExtra(CallActionReceiver.EXTRA_ROOM_CODE, roomCode)
         }
         val declinePendingIntent = PendingIntent.getBroadcast(
             appContext,
@@ -128,15 +221,22 @@ class CallNotificationManager(private val context: Context) {
         val notification = NotificationCompat.Builder(appContext, INCOMING_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_call_notification)
             .setContentTitle(callerName)
-            .setContentText("$callSubtitle · Room ${session.roomCode}")
+            .setContentText("$callSubtitle · Room $roomCode")
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
+            .setColor(0xFF00D68F.toInt())
             .setColorized(true)
+            .setTimeoutAfter(45_000L)
             .setContentIntent(contentPendingIntent)
             .setFullScreenIntent(contentPendingIntent, true)
+            .apply {
+                if (callerAvatar != null) {
+                    setLargeIcon(callerAvatar)
+                }
+            }
             .addPerson(caller)
             .setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(
@@ -217,12 +317,17 @@ class CallNotificationManager(private val context: Context) {
     companion object {
         const val INCOMING_CHANNEL_ID = "pulsecast_incoming_calls"
         const val ONGOING_CHANNEL_ID = "pulsecast_ongoing_calls"
+        const val AVAILABILITY_CHANNEL_ID = "pulsecast_call_availability"
         const val INCOMING_NOTIFICATION_ID = 4101
         const val ONGOING_NOTIFICATION_ID = 4102
+        const val AVAILABILITY_NOTIFICATION_ID = 4104
+        const val RECONNECT_NOTIFICATION_ID = 4105
         private const val REQUEST_CONTENT = 1001
         private const val REQUEST_ANSWER = 1002
         private const val REQUEST_DECLINE = 1003
         private const val REQUEST_ONGOING_CONTENT = 1004
         private const val REQUEST_HANGUP = 1005
+        private const val REQUEST_AVAILABILITY = 1007
+        private const val REQUEST_RECONNECT = 1008
     }
 }

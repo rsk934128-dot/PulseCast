@@ -34,6 +34,7 @@ class CallRingtoneController(private val context: Context) {
     private var incomingTimeoutJob: Job? = null
     private var outgoingRingbackJob: Job? = null
     private var toneGenerator: ToneGenerator? = null
+    private var ringtoneAudioFocusRequest: android.media.AudioFocusRequest? = null
 
     @Volatile
     var isRinging: Boolean = false
@@ -58,10 +59,15 @@ class CallRingtoneController(private val context: Context) {
         }.getOrNull()
         val ringerMode = runCatching { audioManager?.ringerMode }.getOrNull() ?: AudioManager.RINGER_MODE_NORMAL
         val ringVolume = runCatching { audioManager?.getStreamVolume(AudioManager.STREAM_RING) ?: 1 }.getOrDefault(1)
+        val audioMode = runCatching { audioManager?.mode ?: AudioManager.MODE_NORMAL }.getOrDefault(AudioManager.MODE_NORMAL)
+
+        if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+            requestRingtoneAudioFocus(audioManager)
+        }
 
         val ringtoneUri = resolveRingtoneUri()
         var startedNativeRingtone = false
-        if (ringtoneUri != null && ringerMode != AudioManager.RINGER_MODE_SILENT) {
+        if (ringtoneUri != null && ringerMode != AudioManager.RINGER_MODE_SILENT && ringVolume > 0) {
             startedNativeRingtone = runCatching {
                 MediaPlayer().apply {
                     setAudioAttributes(
@@ -70,6 +76,16 @@ class CallRingtoneController(private val context: Context) {
                             .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                             .build()
                     )
+                    setOnErrorListener { player, _, _ ->
+                        runCatching { player.release() }
+                        if (mediaPlayer === player) {
+                            mediaPlayer = null
+                        }
+                        if (isRinging && activeRingingCallId == callId && incomingSynthJob == null) {
+                            startSynthesizedIncomingRing(callId, useMediaUsage = true)
+                        }
+                        true
+                    }
                     setDataSource(appContext, ringtoneUri)
                     isLooping = true
                     prepare()
@@ -100,10 +116,26 @@ class CallRingtoneController(private val context: Context) {
             }
         }
 
-        // Synthesize an audible dual-tone ringtone fallback if system ringtone failed/missing
-        // or if the device/emulator ring stream is muted while ringer mode is normal.
-        if (ringerMode != AudioManager.RINGER_MODE_SILENT && (!startedNativeRingtone || ringVolume <= 0)) {
-            startSynthesizedIncomingRing(callId, useMediaUsage = ringVolume <= 0 || !startedNativeRingtone)
+        // Synthesize an audible dual-tone ringtone fallback if system ringtone failed/missing,
+        // if the ring stream is muted, or if audio mode is still in communication routing.
+        if (ringerMode != AudioManager.RINGER_MODE_SILENT &&
+            (!startedNativeRingtone || ringVolume <= 0 || audioMode != AudioManager.MODE_NORMAL)
+        ) {
+            startSynthesizedIncomingRing(callId, useMediaUsage = ringVolume <= 0 || !startedNativeRingtone || audioMode != AudioManager.MODE_NORMAL)
+        } else if (ringerMode != AudioManager.RINGER_MODE_SILENT && startedNativeRingtone) {
+            // Watchdog: if MediaPlayer fails silently after prepare/start (common on some devices/emulators),
+            // kick in the synthesized ringtone on USAGE_MEDIA so calls never go unheard.
+            scope.launch {
+                delay(350L)
+                if (isRinging && activeRingingCallId == callId && incomingSynthJob == null) {
+                    val nativePlaying = runCatching {
+                        (mediaPlayer?.isPlaying == true) || (fallbackRingtone?.isPlaying == true)
+                    }.getOrDefault(false)
+                    if (!nativePlaying) {
+                        startSynthesizedIncomingRing(callId, useMediaUsage = true)
+                    }
+                }
+            }
         }
 
         if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
@@ -137,6 +169,7 @@ class CallRingtoneController(private val context: Context) {
         runCatching { fallbackRingtone?.stop() }
         fallbackRingtone = null
 
+        abandonRingtoneAudioFocus()
         stopVibration()
     }
 
@@ -150,44 +183,26 @@ class CallRingtoneController(private val context: Context) {
             val audioManager = runCatching {
                 appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             }.getOrNull()
-            val voiceVol = runCatching { audioManager?.getStreamVolume(AudioManager.STREAM_VOICE_CALL) ?: 1 }.getOrDefault(1)
 
-            val generator = runCatching {
-                ToneGenerator(
-                    if (voiceVol > 0) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC,
-                    85
+            while (isActive && isPlayingRingback && activeRingbackCallId == callId) {
+                val mode = runCatching { audioManager?.mode ?: AudioManager.MODE_NORMAL }.getOrDefault(AudioManager.MODE_NORMAL)
+                val speakerOn = runCatching {
+                    @Suppress("DEPRECATION")
+                    audioManager?.isSpeakerphoneOn == true
+                }.getOrDefault(false)
+                val usage = if (mode == AudioManager.MODE_IN_COMMUNICATION && !speakerOn) {
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION
+                } else {
+                    AudioAttributes.USAGE_MEDIA
+                }
+                playDualToneBurst(
+                    freqA = 440.0,
+                    freqB = 480.0,
+                    durationMs = 1100,
+                    amplitude = 0.28,
+                    usage = usage
                 )
-            }.getOrNull()
-            toneGenerator = generator
-
-            try {
-                while (isActive && isPlayingRingback && activeRingbackCallId == callId) {
-                    val playedTone = if (generator != null) {
-                        runCatching {
-                            generator.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1200)
-                        }.getOrDefault(false)
-                    } else {
-                        false
-                    }
-                    if (!playedTone) {
-                        playDualToneBurst(
-                            freqA = 440.0,
-                            freqB = 480.0,
-                            durationMs = 1100,
-                            amplitude = 0.25,
-                            usage = AudioAttributes.USAGE_MEDIA
-                        )
-                    } else {
-                        delay(1200L)
-                    }
-                    delay(1900L)
-                }
-            } finally {
-                runCatching { generator?.stopTone() }
-                runCatching { generator?.release() }
-                if (toneGenerator === generator) {
-                    toneGenerator = null
-                }
+                delay(1900L)
             }
         }
     }
@@ -210,7 +225,48 @@ class CallRingtoneController(private val context: Context) {
         }
     }
 
+    private fun requestRingtoneAudioFocus(audioManager: AudioManager?) {
+        audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val focusReq = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .build()
+                ringtoneAudioFocusRequest = focusReq
+                audioManager.requestAudioFocus(focusReq)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_RING,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+        }
+    }
+
+    private fun abandonRingtoneAudioFocus() {
+        val audioManager = runCatching {
+            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull() ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ringtoneAudioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                ringtoneAudioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            }
+        }
+    }
+
     private fun startSynthesizedIncomingRing(callId: String, useMediaUsage: Boolean) {
+        if (incomingSynthJob != null && activeRingingCallId == callId) return
         val usage = if (useMediaUsage) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_NOTIFICATION_RINGTONE
         incomingSynthJob = scope.launch(Dispatchers.Default) {
             while (isActive && isRinging && activeRingingCallId == callId) {
@@ -218,7 +274,7 @@ class CallRingtoneController(private val context: Context) {
                     freqA = 523.25,
                     freqB = 659.25,
                     durationMs = 360,
-                    amplitude = 0.35,
+                    amplitude = 0.38,
                     usage = usage
                 )
                 delay(120L)
@@ -227,7 +283,7 @@ class CallRingtoneController(private val context: Context) {
                     freqA = 659.25,
                     freqB = 783.99,
                     durationMs = 460,
-                    amplitude = 0.35,
+                    amplitude = 0.38,
                     usage = usage
                 )
                 delay(1200L)

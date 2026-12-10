@@ -640,9 +640,12 @@ export async function joinCallSession(
   if (session.status === "ended") {
     throw new Error("This call session has already ended.");
   }
-  const updatedIds = Array.from(new Set([...session.participantIds, uid])).slice(0, 12);
+  const updatedIds = session.participantIds.includes(uid)
+    ? Array.from(new Set(session.participantIds)).slice(0, 12)
+    : [...Array.from(new Set(session.participantIds)).slice(0, 11), uid];
+  const safeUserName = (userName.trim() || "Guest").slice(0, 60);
   const updatedNames = Array.from(
-    new Set([...(session.participantNames || []), userName.trim() || "Guest"])
+    new Set([...(session.participantNames || []), safeUserName])
   ).slice(0, 12);
   await updateDoc(callRef, {
     participantIds: updatedIds,

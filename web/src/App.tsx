@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { Download, Film, LogOut, MessageSquare, PhoneCall, Radio, ShieldCheck, UserCircle } from "lucide-react";
 import { auth, hasWebFirebaseConfig } from "./firebase";
@@ -230,30 +230,89 @@ export function App() {
     setActiveCall(updated);
   }, [callSessions, activeCall?.id, activeCall?.roomCode]);
 
+  const firstObservedRingingRef = useRef<Map<string, number>>(new Map());
+  const serverClockOffsetRef = useRef<number>(0);
+
   const incomingCall = useMemo(() => {
     if (!user || activeCall) return null;
     const nowMs = Date.now();
+    const accountServerMs =
+      toTimestampMillis(account?.lastActiveAt) || toTimestampMillis(account?.updatedAt);
+    if (accountServerMs > 0) {
+      serverClockOffsetRef.current = accountServerMs - nowMs;
+    }
+    const effectiveNowMs = nowMs + serverClockOffsetRef.current;
+
     return (
       callSessions.find((s) => {
         if (s.status !== "ringing") return false;
         if (!s.hostId || s.hostId === user.uid) return false;
         if (!s.participantIds.includes(user.uid)) return false;
         if (dismissedCallIds.has(s.id) || dismissedCallIds.has(s.roomCode)) return false;
+
+        const key = s.roomCode || s.id;
+        let firstSeen = firstObservedRingingRef.current.get(key);
+        if (firstSeen === undefined) {
+          firstSeen = nowMs;
+          firstObservedRingingRef.current.set(key, firstSeen);
+        }
+        const isLocallyFresh = nowMs - firstSeen <= CALL_RING_WINDOW_MS;
         const refMs = toTimestampMillis(s.updatedAt) || toTimestampMillis(s.createdAt);
-        if (refMs > 0 && nowMs - refMs > CALL_RING_WINDOW_MS) return false;
+        if (refMs > 0 && effectiveNowMs - refMs > CALL_RING_WINDOW_MS) {
+          return serverClockOffsetRef.current === 0 && isLocallyFresh && Math.abs(nowMs - refMs) <= 24 * 60 * 60 * 1000;
+        }
         return true;
       }) || null
     );
-  }, [user?.uid, activeCall, callSessions, dismissedCallIds]);
+  }, [user?.uid, activeCall, callSessions, dismissedCallIds, account?.lastActiveAt, account?.updatedAt]);
 
-  // Trigger incoming ringtone & outgoing ringback
+  // Trigger incoming ringtone & background browser notification
   useEffect(() => {
-    if (incomingCall) {
-      callAudio.startIncomingRingtone(incomingCall.roomCode || incomingCall.id);
-    } else {
+    if (!incomingCall) {
       callAudio.stopIncomingRingtone();
+      document.title = "PulseCast";
+      return;
     }
-  }, [incomingCall?.id, incomingCall?.roomCode]);
+
+    const roomKey = incomingCall.roomCode || incomingCall.id;
+    const caller = incomingCall.hostName || "PulseCast Caller";
+    const callLabel =
+      incomingCall.callType === "audio"
+        ? "Incoming Audio Call"
+        : incomingCall.callType === "group"
+        ? "Incoming Group Call"
+        : "Incoming Video Call";
+
+    document.title = `${caller} — ${callLabel} · PulseCast`;
+    callAudio.startIncomingRingtone(roomKey);
+
+    let systemNotification: Notification | null = null;
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "granted" &&
+      (document.visibilityState !== "visible" || !document.hasFocus())
+    ) {
+      try {
+        systemNotification = new Notification(`${caller} (${callLabel})`, {
+          body: `Room ${roomKey} · Click to open and Answer or Decline`,
+          tag: `pulsecast-call-${roomKey}`,
+          requireInteraction: true
+        });
+        systemNotification.onclick = () => {
+          window.focus();
+          setActiveTab("calls");
+          systemNotification?.close();
+        };
+      } catch {
+        // Ignore browsers blocking foreground Notification construction
+      }
+    }
+
+    return () => {
+      systemNotification?.close();
+    };
+  }, [incomingCall?.id, incomingCall?.roomCode, incomingCall?.hostName, incomingCall?.callType]);
 
   useEffect(() => {
     if (user && activeCall && activeCall.status === "ringing" && activeCall.hostId === user.uid) {
@@ -299,6 +358,9 @@ export function App() {
     targetCreator?: CreatorProfile | null
   ) => {
     void callAudio.unlock();
+    if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+      void Notification.requestPermission().catch(() => {});
+    }
     try {
       const invitedIds = targetCreator ? [targetCreator.userId] : [];
       const invitedNames = targetCreator ? [targetCreator.displayName] : [];
@@ -352,6 +414,9 @@ export function App() {
 
   const handleAnswerCall = async (session: CallSession) => {
     void callAudio.unlock();
+    if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+      void Notification.requestPermission().catch(() => {});
+    }
     callAudio.stopIncomingRingtone();
     const code = session.roomCode || session.id;
     setDismissedCallIds((prev) => {
@@ -360,7 +425,7 @@ export function App() {
       next.add(code);
       return next;
     });
-    setActiveCall({ ...session, status: "active" });
+    setActiveCall(session);
     setActiveTab("calls");
     try {
       const joined = await joinCallSession(code, user.uid, resolvedName);

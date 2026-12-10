@@ -99,4 +99,22 @@
     <string name="people_quick_chat">Chat</string>
     <string name="people_strip_heading_format">People on PulseCast (%1$d)</string>
     <string name="video_comments_cd">Comments</string>
+    <string name="screen_share_notification_title">Screen Sharing Active</string>
+    <string name="screen_share_notification_text">Sharing your screen on a PulseCast call</string>
+    <string name="screen_share_notification_text_room">Sharing your screen in room %1$s</string>
+    <string name="call_screen_share_start">Share screen</string>
+    <string name="call_screen_share_stop">Stop screen sharing</string>
+    <string name="call_screen_share_badge">Sharing Screen</string>
+    <string name="call_channel_availability_name">Call Availability</string>
+    <string name="call_channel_availability_desc">Keeps PulseCast ready to ring and show incoming call controls even when closed</string>
+    <string name="call_availability_notification_title">PulseCast Calls Ready</string>
+    <string name="call_availability_notification_text">Listening for incoming audio and video calls</string>
+    <string name="incoming_call_tap_to_answer_hint">Tap Answer to connect immediately</string>
+    <string name="call_reconnect_prompt_title">Tap to keep PulseCast calls active</string>
+    <string name="call_reconnect_prompt_text">Tap to resume background ringtone &amp; call notifications after restart</string>
+    <string name="call_readiness_title">Background Call Readiness</string>
+    <string name="call_readiness_subtitle">To receive ringing calls when the app is closed or locked, allow notifications and unrestricted background battery.</string>
+    <string name="call_readiness_enable_notifications">Enable Notifications</string>
+    <string name="call_readiness_enable_fullscreen">Allow Lock-Screen Popups</string>
+    <string name="call_readiness_battery_settings">Unrestricted Battery</string>
 </resources>

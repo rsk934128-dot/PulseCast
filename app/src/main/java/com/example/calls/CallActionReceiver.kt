@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.example.R
+import com.example.data.CallSession
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -27,6 +28,9 @@ object CallActionBus {
     private val _pendingAction = MutableStateFlow<CallNotificationAction?>(null)
     val pendingAction: StateFlow<CallNotificationAction?> = _pendingAction.asStateFlow()
 
+    private val _pendingIncomingPreview = MutableStateFlow<CallSession?>(null)
+    val pendingIncomingPreview: StateFlow<CallSession?> = _pendingIncomingPreview.asStateFlow()
+
     fun emit(action: CallNotificationAction) {
         _pendingAction.value = action
     }
@@ -35,6 +39,10 @@ object CallActionBus {
         if (_pendingAction.value == action) {
             _pendingAction.value = null
         }
+    }
+
+    fun setIncomingPreview(session: CallSession?) {
+        _pendingIncomingPreview.value = session
     }
 }
 
@@ -45,7 +53,9 @@ class CallActionReceiver : BroadcastReceiver() {
             ACTION_DECLINE_CALL -> {
                 CallRingtoneController.stopAllGlobal(context)
                 CallNotificationManager(context).dismissIncomingCallNotification()
+                CallActionBus.setIncomingPreview(null)
                 if (roomCode.isNotEmpty()) {
+                    CallIncomingCoordinator.dismissCall(roomCode)
                     CallActionBus.emit(CallNotificationAction.Decline(roomCode))
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
@@ -74,6 +84,7 @@ class CallActionReceiver : BroadcastReceiver() {
             }
 
             ACTION_HANGUP_CALL -> {
+                CallRingtoneController.stopAllGlobal(context)
                 CallNotificationManager(context).dismissOngoingCallNotification()
                 if (roomCode.isNotEmpty()) {
                     CallActionBus.emit(CallNotificationAction.Hangup(roomCode))
@@ -83,10 +94,14 @@ class CallActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        const val ACTION_SHOW_INCOMING_CALL = "com.example.calls.ACTION_SHOW_INCOMING_CALL"
         const val ACTION_ANSWER_CALL = "com.example.calls.ACTION_ANSWER_CALL"
         const val ACTION_DECLINE_CALL = "com.example.calls.ACTION_DECLINE_CALL"
         const val ACTION_HANGUP_CALL = "com.example.calls.ACTION_HANGUP_CALL"
         const val EXTRA_ROOM_CODE = "extra_room_code"
         const val EXTRA_CALL_ACTION = "extra_call_action"
+        const val EXTRA_CALLER_NAME = "extra_caller_name"
+        const val EXTRA_CALL_TYPE = "extra_call_type"
+        const val EXTRA_HOST_ID = "extra_host_id"
     }
 }
