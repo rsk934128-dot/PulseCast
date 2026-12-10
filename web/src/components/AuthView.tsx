@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { signInWithPopup } from "firebase/auth";
+import { useEffect, useState } from "react";
+import { getRedirectResult, signInWithPopup, signInWithRedirect } from "firebase/auth";
 import {
   AlertTriangle,
+  Copy,
   ExternalLink,
   KeyRound,
   MessageSquare,
@@ -34,8 +35,30 @@ export function AuthView({ onSignedIn }: AuthViewProps) {
   const [snippetInput, setSnippetInput] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState(firebaseWebConfig.apiKey);
   const [appIdInput, setAppIdInput] = useState(firebaseWebConfig.appId);
+  const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   const firebaseSettingsUrl = `https://console.firebase.google.com/project/${firebaseWebConfig.projectId}/settings/general`;
+  const firebaseAuthDomainsUrl = `https://console.firebase.google.com/project/${firebaseWebConfig.projectId}/authentication/settings`;
+
+  useEffect(() => {
+    if (!auth) return;
+    getRedirectResult(auth)
+      .then((cred) => {
+        if (cred?.user) {
+          onSignedIn?.();
+        }
+      })
+      .catch((err: unknown) => {
+        const code = typeof err === "object" && err && "code" in err ? String((err as { code: string }).code) : "";
+        if (code === "auth/unauthorized-domain" && typeof window !== "undefined") {
+          setUnauthorizedDomainHost(window.location.hostname);
+          setError(
+            `This domain (${window.location.hostname}) needs to be added to Firebase Auth -> Authorized domains.`
+          );
+        }
+      });
+  }, []);
 
   const handleSnippetChange = (text: string) => {
     setSnippetInput(text);
@@ -74,15 +97,25 @@ export function AuthView({ onSignedIn }: AuthViewProps) {
     }
     setLoading(true);
     setError(null);
+    setUnauthorizedDomainHost(null);
     try {
       await signInWithPopup(auth, googleProvider);
       onSignedIn?.();
     } catch (err: unknown) {
       const code = typeof err === "object" && err && "code" in err ? String((err as { code: string }).code) : "";
       const message = err instanceof Error ? err.message : "Failed to sign in with Google.";
-      if (code === "auth/unauthorized-domain") {
+      if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          setError(redirectErr instanceof Error ? redirectErr.message : message);
+        }
+      } else if (code === "auth/unauthorized-domain") {
+        const host = typeof window !== "undefined" ? window.location.hostname : "";
+        setUnauthorizedDomainHost(host);
         setError(
-          `This domain (${window.location.hostname}) is not authorized in Firebase Auth. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains.`
+          `This domain (${host}) is not authorized in Firebase Auth. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains.`
         );
       } else {
         setError(message);
@@ -230,10 +263,39 @@ export function AuthView({ onSignedIn }: AuthViewProps) {
               padding: "12px 14px",
               marginBottom: 16,
               fontSize: "0.86rem",
-              lineHeight: 1.45
+              lineHeight: 1.45,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10
             }}
           >
-            {error}
+            <div>{error}</div>
+            {unauthorizedDomainHost && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(unauthorizedDomainHost);
+                    setCopiedDomain(true);
+                    window.setTimeout(() => setCopiedDomain(false), 2500);
+                  }}
+                >
+                  <Copy size={13} />
+                  {copiedDomain ? `Copied ${unauthorizedDomainHost}` : `Copy ${unauthorizedDomainHost}`}
+                </button>
+                <a
+                  href={firebaseAuthDomainsUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{ textDecoration: "none" }}
+                >
+                  <ExternalLink size={13} />
+                  Open Authorized Domains
+                </a>
+              </div>
+            )}
           </div>
         )}
 
