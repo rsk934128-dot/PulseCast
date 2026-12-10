@@ -132,21 +132,21 @@ export function FeedView({
                       <Play size={22} fill="currentColor" />
                     </div>
                   </div>
-                  <span className="duration-pill">{formatDuration(video.durationSec)}</span>
+                  <span className="duration-pill">{formatDuration(video.durationSec ?? 0)}</span>
                 </div>
 
                 <div className="video-body">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span className="badge">{video.category}</span>
+                    <span className="badge">{video.category || "Studio"}</span>
                     {video.visibility === "private" && <span className="badge amber">Draft</span>}
                   </div>
                   <div className="video-title" onClick={() => onSelectVideo(video)}>
-                    {video.title}
+                    {video.title || "Untitled Video"}
                   </div>
                   <div className="video-meta">
-                    <span>@{video.authorName}</span>
+                    <span>@{video.authorName || "Creator"}</span>
                     <span>
-                      {video.likesCount} likes · {video.commentsCount} comments
+                      {video.likesCount ?? 0} likes · {video.commentsCount ?? 0} comments
                     </span>
                   </div>
                   <div className="video-actions">

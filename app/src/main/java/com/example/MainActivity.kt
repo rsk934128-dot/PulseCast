@@ -74,6 +74,7 @@ import com.example.calls.CallNotificationManager
 import com.example.calls.CallRingtoneController
 import com.example.calls.IncomingCallListenerService
 import com.example.calls.IncomingCallOverlay
+import com.example.calls.ScreenShareService
 import com.example.data.CallSession
 import com.example.data.PulseCastRepository
 import com.example.media.FirebaseStorageVideoUploader
@@ -132,6 +133,16 @@ class MainActivity : ComponentActivity() {
                         ?.requestDismissKeyguard(this, null)
                 }
                 CallActionBus.emit(CallNotificationAction.Answer(roomCode))
+            }
+
+            CallActionReceiver.ACTION_HANGUP_CALL -> {
+                CallIncomingCoordinator.dismissCall(roomCode)
+                CallRingtoneController.stopAllGlobal(this)
+                CallNotificationManager(this).dismissOngoingCallNotification()
+                CallNotificationManager(this).dismissIncomingCallNotification()
+                CallActionBus.setIncomingPreview(null)
+                ScreenShareService.stop(this)
+                CallActionBus.emit(CallNotificationAction.Hangup(roomCode))
             }
 
             CallActionReceiver.ACTION_SHOW_INCOMING_CALL -> {
@@ -525,7 +536,15 @@ private fun PulseCastMainShell(
                             candidate = candidate
                         )
                     },
-                    onEndCall = { duration -> viewModel.endActiveCall(duration) },
+                    onEndCall = { duration ->
+                        CallRingtoneController.stopAllGlobal(context)
+                        callRingtoneController.stopOutgoingRingback()
+                        callRingtoneController.stopIncomingRingtone()
+                        callNotificationManager.dismissOngoingCallNotification()
+                        callNotificationManager.dismissIncomingCallNotification()
+                        ScreenShareService.stop(context)
+                        viewModel.endActiveCall(duration)
+                    },
                     modifier = Modifier.fillMaxSize(),
                     peerPhotoUrl = peerCreator?.photoUrl,
                     peerAvatarBase64 = peerCreator?.avatarBase64,

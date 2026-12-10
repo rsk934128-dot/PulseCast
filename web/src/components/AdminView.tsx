@@ -233,27 +233,27 @@ export function AdminView({
 
   const filteredVideos = videos.filter((v) =>
     !q ||
-    v.title.toLowerCase().includes(q) ||
-    v.authorName.toLowerCase().includes(q) ||
-    v.category.toLowerCase().includes(q)
+    (v.title || "").toLowerCase().includes(q) ||
+    (v.authorName || "").toLowerCase().includes(q) ||
+    (v.category || "").toLowerCase().includes(q)
   );
   const filteredCreators = creators.filter((c) =>
     !q ||
-    c.displayName.toLowerCase().includes(q) ||
-    c.handle.toLowerCase().includes(q) ||
-    c.userId.toLowerCase().includes(q)
+    (c.displayName || "").toLowerCase().includes(q) ||
+    (c.handle || "").toLowerCase().includes(q) ||
+    (c.userId || "").toLowerCase().includes(q)
   );
   const filteredCalls = calls.filter((c) =>
     !q ||
-    c.roomCode.toLowerCase().includes(q) ||
-    c.hostName.toLowerCase().includes(q) ||
-    c.status.toLowerCase().includes(q)
+    (c.roomCode || "").toLowerCase().includes(q) ||
+    (c.hostName || "").toLowerCase().includes(q) ||
+    (c.status || "").toLowerCase().includes(q)
   );
   const filteredUsers = users.filter((u) =>
     !q ||
-    u.displayName.toLowerCase().includes(q) ||
-    u.email.toLowerCase().includes(q) ||
-    u.userId.toLowerCase().includes(q)
+    (u.displayName || "").toLowerCase().includes(q) ||
+    (u.email || "").toLowerCase().includes(q) ||
+    (u.userId || "").toLowerCase().includes(q)
   );
 
   const openGrantModal = (prefill?: UserAccount) => {
@@ -626,10 +626,10 @@ export function AdminView({
                   >
                     <div>
                       <div style={{ fontWeight: 700 }}>
-                        {s.roomCode} · {s.callType.toUpperCase()}
+                        {s.roomCode} · {(s.callType || "video").toUpperCase()}
                       </div>
                       <div style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: 2 }}>
-                        Host: {s.hostName} · {s.participantIds.length} participant(s) · {formatDuration(s.durationSec)}
+                        Host: {s.hostName || "Creator"} · {(s.participantIds || []).length} participant(s) · {formatDuration(s.durationSec ?? 0)}
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>

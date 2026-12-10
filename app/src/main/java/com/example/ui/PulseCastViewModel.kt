@@ -902,7 +902,11 @@ class PulseCastViewModel(
 
     fun endActiveCall(durationSec: Long) {
         val callId = _activeCallId.value ?: return
+        val normalized = normalizeRoomCode(callId)
         _activeCallId.value = null
+        CallIncomingCoordinator.dismissCall(normalized)
+        CallActionBus.setIncomingPreview(null)
+        _dismissedIncomingCallIds.value = _dismissedIncomingCallIds.value + callId + normalized
         viewModelScope.launch {
             repository.endCallSession(callId, durationSec)
                 .onSuccess { _snackbarEvents.tryEmit("Call ended (${durationSec}s)") }

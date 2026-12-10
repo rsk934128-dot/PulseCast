@@ -14,6 +14,7 @@ import {
 import {
   auth,
   clearRuntimeFirebaseConfig,
+  firebaseInitError,
   firebaseWebConfig,
   googleProvider,
   hasRuntimeFirebaseOverride,
@@ -28,8 +29,8 @@ interface AuthViewProps {
 
 export function AuthView({ onSignedIn }: AuthViewProps) {
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [showManualSetup, setShowManualSetup] = useState(!hasWebFirebaseConfig);
+  const [error, setError] = useState<string | null>(firebaseInitError);
+  const [showManualSetup, setShowManualSetup] = useState(!hasWebFirebaseConfig || Boolean(firebaseInitError));
   const [snippetInput, setSnippetInput] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState(firebaseWebConfig.apiKey);
   const [appIdInput, setAppIdInput] = useState(firebaseWebConfig.appId);

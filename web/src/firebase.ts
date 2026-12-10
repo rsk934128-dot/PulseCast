@@ -41,12 +41,20 @@ export function saveRuntimeFirebaseConfig(config: RuntimeFirebaseConfig): void {
     appId: config.appId?.trim() || undefined,
     databaseId: config.databaseId?.trim() || undefined
   };
-  window.localStorage.setItem(RUNTIME_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
+  try {
+    window.localStorage.setItem(RUNTIME_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage quota / strict privacy mode errors
+  }
 }
 
 export function clearRuntimeFirebaseConfig(): void {
   if (typeof window === "undefined") return;
-  window.localStorage.removeItem(RUNTIME_CONFIG_STORAGE_KEY);
+  try {
+    window.localStorage.removeItem(RUNTIME_CONFIG_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 export function parseFirebaseConfigSnippet(rawInput: string): RuntimeFirebaseConfig {
@@ -115,25 +123,33 @@ let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
 let storageInstance: FirebaseStorage | null = null;
+let initErrorMessage: string | null = null;
 
 if (hasWebFirebaseConfig) {
-  appInstance = getApps().length
-    ? getApps()[0]
-    : initializeApp({
-        apiKey: firebaseWebConfig.apiKey,
-        authDomain: firebaseWebConfig.authDomain,
-        projectId: firebaseWebConfig.projectId,
-        storageBucket: firebaseWebConfig.storageBucket,
-        messagingSenderId: firebaseWebConfig.messagingSenderId,
-        ...(firebaseWebConfig.appId ? { appId: firebaseWebConfig.appId } : {})
-      });
-  authInstance = getAuth(appInstance);
-  dbInstance = getFirestore(appInstance, firebaseWebConfig.databaseId);
-  storageInstance = getStorage(appInstance);
+  try {
+    appInstance = getApps().length
+      ? getApps()[0]
+      : initializeApp({
+          apiKey: firebaseWebConfig.apiKey,
+          authDomain: firebaseWebConfig.authDomain,
+          projectId: firebaseWebConfig.projectId,
+          storageBucket: firebaseWebConfig.storageBucket,
+          messagingSenderId: firebaseWebConfig.messagingSenderId,
+          ...(firebaseWebConfig.appId ? { appId: firebaseWebConfig.appId } : {})
+        });
+    authInstance = getAuth(appInstance);
+    dbInstance = getFirestore(appInstance, firebaseWebConfig.databaseId);
+    storageInstance = getStorage(appInstance);
+  } catch (err) {
+    initErrorMessage = err instanceof Error ? err.message : "Failed to initialize Firebase Web SDK.";
+    console.error("PulseCast Firebase init error:", err);
+  }
 }
 
 export const firebaseApp = appInstance;
 export const auth = authInstance;
 export const db = dbInstance;
 export const storage = storageInstance;
+export const firebaseInitError = initErrorMessage;
 export const googleProvider = new GoogleAuthProvider();
+

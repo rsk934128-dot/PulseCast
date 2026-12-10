@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { Download, Film, LogOut, MessageSquare, PhoneCall, Radio, ShieldCheck, UserCircle } from "lucide-react";
 import { auth, hasWebFirebaseConfig } from "./firebase";
@@ -30,7 +30,6 @@ import { FeedView } from "./components/FeedView";
 import { ChatsView } from "./components/ChatsView";
 import { CallsView } from "./components/CallsView";
 import { ProfileView } from "./components/ProfileView";
-import { AdminView } from "./components/AdminView";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { CreatorProfileModal } from "./components/CreatorProfileModal";
 import { UserAvatar } from "./components/UserAvatar";
@@ -61,6 +60,9 @@ function getInitialTabFromUrl(): TabId {
 
 const BOOTSTRAPPED_ADMIN_EMAIL = "rsk755734@gmail.com";
 const CALL_RING_WINDOW_MS = 3 * 60 * 1000;
+const AdminView = lazy(() =>
+  import("./components/AdminView").then((mod) => ({ default: mod.AdminView }))
+);
 
 export function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -215,6 +217,22 @@ export function App() {
     };
   }, [user?.uid, isAdmin]);
 
+  const handleActiveCallChange = (next: CallSession | null) => {
+    if (!next && activeCall) {
+      callAudio.stopIncomingRingtone();
+      callAudio.stopOutgoingRingback();
+      const closedId = activeCall.id;
+      const closedCode = activeCall.roomCode || activeCall.id;
+      setDismissedCallIds((prev) => {
+        const updatedSet = new Set(prev);
+        if (closedId) updatedSet.add(closedId);
+        if (closedCode) updatedSet.add(closedCode);
+        return updatedSet;
+      });
+    }
+    setActiveCall(next);
+  };
+
   // Keep activeCall synced with live Firestore call_sessions updates
   useEffect(() => {
     if (!activeCall) return;
@@ -223,7 +241,7 @@ export function App() {
     );
     if (!updated) return;
     if (updated.status === "ended") {
-      setActiveCall(null);
+      handleActiveCallChange(null);
       notify(`Call ${updated.roomCode} ended.`);
       return;
     }
@@ -247,7 +265,7 @@ export function App() {
       callSessions.find((s) => {
         if (s.status !== "ringing") return false;
         if (!s.hostId || s.hostId === user.uid) return false;
-        if (!s.participantIds.includes(user.uid)) return false;
+        if (!(s.participantIds || []).includes(user.uid)) return false;
         if (dismissedCallIds.has(s.id) || dismissedCallIds.has(s.roomCode)) return false;
 
         const key = s.roomCode || s.id;
@@ -375,22 +393,24 @@ export function App() {
       setActiveTab("calls");
 
       if (targetCreator) {
-        const existingThread = chats.find(
-          (t) =>
+        const existingThread = chats.find((t) => {
+          const ids = t.participantIds || [];
+          return (
             !t.isGroup &&
-            t.participantIds.length === 2 &&
-            t.participantIds.includes(user.uid) &&
-            t.participantIds.includes(targetCreator.userId)
-        );
+            ids.length === 2 &&
+            ids.includes(user.uid) &&
+            ids.includes(targetCreator.userId)
+          );
+        });
         const chatId =
           existingThread?.id ||
           (await createChatThread({
             uid: user.uid,
             creatorName: resolvedName,
-            title: targetCreator.displayName || `@${targetCreator.handle}`,
+            title: targetCreator.displayName || `@${targetCreator.handle || "creator"}`,
             isGroup: false,
             participantIds: [targetCreator.userId],
-            participantNames: [targetCreator.displayName]
+            participantNames: [targetCreator.displayName || "Creator"]
           }));
         await sendMessage({
           chatId,
@@ -398,7 +418,7 @@ export function App() {
           senderName: resolvedName,
           participantIds: [user.uid, targetCreator.userId],
           messageType: "call_event",
-          text: `Started ${callType.toUpperCase()} call · Room ${session.roomCode}`
+          text: `Started ${(callType || "video").toUpperCase()} call · Room ${session.roomCode}`
         }).catch(() => {});
       }
 
@@ -591,7 +611,7 @@ export function App() {
               sessions={callSessions}
               creators={creators}
               activeCall={activeCall}
-              onActiveCallChange={setActiveCall}
+              onActiveCallChange={handleActiveCallChange}
               onStartCall={handleStartCall}
               onAnswerCall={handleAnswerCall}
               onDeclineCall={handleDeclineCall}
@@ -623,36 +643,46 @@ export function App() {
           )}
 
           {activeTab === "admin" && isAdmin && (
-            <AdminView
-              currentUserId={user.uid}
-              currentUserEmail={user.email || ""}
-              videos={adminVideos}
-              creators={adminCreators}
-              calls={adminCalls}
-              users={adminUsers}
-              admins={adminsList}
-              onNotify={notify}
-            />
+            <Suspense
+              fallback={
+                <div className="card" style={{ textAlign: "center", color: "var(--text-secondary)" }}>
+                  Loading Admin Console...
+                </div>
+              }
+            >
+              <AdminView
+                currentUserId={user.uid}
+                currentUserEmail={user.email || ""}
+                videos={adminVideos}
+                creators={adminCreators}
+                calls={adminCalls}
+                users={adminUsers}
+                admins={adminsList}
+                onNotify={notify}
+              />
+            </Suspense>
           )}
         </main>
       </div>
 
-      <nav
-        className="mobile-bottom-nav"
-        style={{ gridTemplateColumns: `repeat(${navItems.length}, 1fr)` }}
-      >
-        {navItems.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className={`mobile-nav-btn ${activeTab === id ? "active" : ""}`}
-            onClick={() => setActiveTab(id)}
-          >
-            <Icon size={20} />
-            <span>{label}</span>
-          </button>
-        ))}
-      </nav>
+      {!activeCall && (
+        <nav
+          className="mobile-bottom-nav"
+          style={{ gridTemplateColumns: `repeat(${navItems.length}, 1fr)` }}
+        >
+          {navItems.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={`mobile-nav-btn ${activeTab === id ? "active" : ""}`}
+              onClick={() => setActiveTab(id)}
+            >
+              <Icon size={20} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+      )}
 
       {incomingCall && (
         <IncomingCallModal

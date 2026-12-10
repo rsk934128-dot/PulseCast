@@ -86,8 +86,32 @@ class CallActionReceiver : BroadcastReceiver() {
             ACTION_HANGUP_CALL -> {
                 CallRingtoneController.stopAllGlobal(context)
                 CallNotificationManager(context).dismissOngoingCallNotification()
+                CallNotificationManager(context).dismissIncomingCallNotification()
+                CallActionBus.setIncomingPreview(null)
+                ScreenShareService.stop(context)
                 if (roomCode.isNotEmpty()) {
+                    CallIncomingCoordinator.dismissCall(roomCode)
                     CallActionBus.emit(CallNotificationAction.Hangup(roomCode))
+                    val pendingResult = goAsync()
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val currentUser = FirebaseAuth.getInstance().currentUser
+                            if (currentUser != null) {
+                                val dbId = context.getString(R.string.firestore_database_id)
+                                val db = FirebaseFirestore.getInstance(dbId)
+                                val docRef = db.collection("call_sessions").document(roomCode)
+                                docRef.update(
+                                    mapOf(
+                                        "status" to "ended",
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                ).await()
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
                 }
             }
         }

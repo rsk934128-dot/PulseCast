@@ -1,8 +1,6 @@
-const CACHE_NAME = "pulsecast-pwa-v1";
+const CACHE_NAME = "pulsecast-pwa-v2";
 const OFFLINE_URL = "/offline.html";
 const PRECACHE_ASSETS = [
-  "/",
-  "/index.html",
   "/offline.html",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
@@ -20,7 +18,10 @@ const BYPASS_HOSTS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS))
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_ASSETS))
+      .catch(() => {})
   );
   self.skipWaiting();
 });
@@ -57,24 +58,13 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Always fetch HTML navigations fresh from network so asset hashes never go stale.
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.ok && url.origin === self.location.origin) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return response;
-        })
-        .catch(async () => {
-          const cachedPage = await caches.match(request);
-          if (cachedPage) return cachedPage;
-          const cachedShell = await caches.match("/index.html");
-          if (cachedShell) return cachedShell;
-          const offlineFallback = await caches.match(OFFLINE_URL);
-          return offlineFallback || Response.error();
-        })
+      fetch(request, { cache: "no-store" }).catch(async () => {
+        const offlineFallback = await caches.match(OFFLINE_URL);
+        return offlineFallback || Response.error();
+      })
     );
     return;
   }
@@ -83,19 +73,43 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
-        .then((response) => {
-          if (response && response.ok && response.type === "basic") {
+  const isHashedAsset = url.pathname.startsWith("/assets/");
+
+  if (isHashedAsset) {
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((response) => {
+          const contentType = response.headers.get("content-type") || "";
+          if (
+            response &&
+            response.ok &&
+            response.type === "basic" &&
+            !contentType.includes("text/html")
+          ) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }
           return response;
-        })
-        .catch(() => cached || Response.error());
+        });
+      })
+    );
+    return;
+  }
 
-      return cached || networkFetch;
-    })
+  event.respondWith(
+    fetch(request)
+      .then((response) => {
+        if (response && response.ok && response.type === "basic") {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return response;
+      })
+      .catch(async () => {
+        const cached = await caches.match(request);
+        return cached || Response.error();
+      })
   );
 });
+

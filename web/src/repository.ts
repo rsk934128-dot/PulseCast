@@ -202,7 +202,9 @@ export function observeCreators(
     (snap) => {
       const list = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }) as CreatorProfile)
-        .sort((a, b) => a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase()));
+        .sort((a, b) =>
+          (a.displayName || "").toLowerCase().localeCompare((b.displayName || "").toLowerCase())
+        );
       onData(list);
     },
     (err) => onError?.(err)
@@ -640,9 +642,10 @@ export async function joinCallSession(
   if (session.status === "ended") {
     throw new Error("This call session has already ended.");
   }
-  const updatedIds = session.participantIds.includes(uid)
-    ? Array.from(new Set(session.participantIds)).slice(0, 12)
-    : [...Array.from(new Set(session.participantIds)).slice(0, 11), uid];
+  const existingIds = Array.isArray(session.participantIds) ? session.participantIds : [];
+  const updatedIds = existingIds.includes(uid)
+    ? Array.from(new Set(existingIds)).slice(0, 12)
+    : [...Array.from(new Set(existingIds)).slice(0, 11), uid];
   const safeUserName = (userName.trim() || "Guest").slice(0, 60);
   const updatedNames = Array.from(
     new Set([...(session.participantNames || []), safeUserName])
@@ -658,11 +661,24 @@ export async function joinCallSession(
 
 export async function endCallSession(callId: string, durationSec: number): Promise<void> {
   const firestore = requireDb();
-  await updateDoc(doc(firestore, "call_sessions", callId), {
-    status: "ended",
-    durationSec: Math.max(0, Math.min(86400, Math.round(durationSec))),
-    updatedAt: serverTimestamp()
-  });
+  const callRef = doc(firestore, "call_sessions", callId);
+  try {
+    await updateDoc(callRef, {
+      status: "ended",
+      durationSec: Math.max(0, Math.min(86400, Math.round(durationSec))),
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    try {
+      const snap = await getDoc(callRef);
+      if (snap.exists() && snap.data()?.status === "ended") {
+        return;
+      }
+    } catch {
+      // Fall through to original error if read fails
+    }
+    throw err;
+  }
 }
 
 export async function declineCallSession(callId: string): Promise<void> {
@@ -743,7 +759,9 @@ export function observeAdmins(
     (snap) => {
       const list = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }) as AdminRecord)
-        .sort((a, b) => a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase()));
+        .sort((a, b) =>
+          (a.displayName || "").toLowerCase().localeCompare((b.displayName || "").toLowerCase())
+        );
       onData(list);
     },
     (err) => onError?.(err)
@@ -760,7 +778,9 @@ export function observeAllUsersForAdmin(
     (snap) => {
       const list = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }) as UserAccount)
-        .sort((a, b) => a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase()));
+        .sort((a, b) =>
+          (a.displayName || "").toLowerCase().localeCompare((b.displayName || "").toLowerCase())
+        );
       onData(list);
     },
     (err) => onError?.(err)
@@ -777,7 +797,9 @@ export function observeAllCreatorsForAdmin(
     (snap) => {
       const list = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }) as CreatorProfile)
-        .sort((a, b) => a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase()));
+        .sort((a, b) =>
+          (a.displayName || "").toLowerCase().localeCompare((b.displayName || "").toLowerCase())
+        );
       onData(list);
     },
     (err) => onError?.(err)

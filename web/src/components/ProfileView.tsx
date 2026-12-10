@@ -124,7 +124,7 @@ export function ProfileView({
               {photoUrl ? (
                 <img src={photoUrl} alt={resolvedName} />
               ) : (
-                resolvedName.charAt(0).toUpperCase()
+                (resolvedName || "C").charAt(0).toUpperCase()
               )}
             </div>
             <div>
@@ -309,21 +309,21 @@ export function ProfileView({
                         <Film size={28} />
                       </div>
                     )}
-                    <span className="duration-pill">{formatDuration(video.durationSec)}</span>
+                    <span className="duration-pill">{formatDuration(video.durationSec ?? 0)}</span>
                   </div>
                   <div className="video-body">
                     <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                      <span className="badge">{video.category}</span>
+                      <span className="badge">{video.category || "Studio"}</span>
                       <span className={`badge ${video.visibility === "public" ? "green" : "amber"}`}>
                         {video.visibility === "public" ? "Public" : "Draft"}
                       </span>
                     </div>
                     <div className="video-title" onClick={() => onWatchVideo(video)}>
-                      {video.title}
+                      {video.title || "Untitled Video"}
                     </div>
                     <div className="video-meta">
-                      <span>{video.likesCount} likes</span>
-                      <span>{video.commentsCount} comments</span>
+                      <span>{video.likesCount ?? 0} likes</span>
+                      <span>{video.commentsCount ?? 0} comments</span>
                     </div>
                     <div className="video-actions">
                       <button

@@ -44,8 +44,8 @@ export function ChatsView({
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
-      chat.title.toLowerCase().includes(q) ||
-      chat.lastMessageText.toLowerCase().includes(q)
+      (chat.title || "").toLowerCase().includes(q) ||
+      (chat.lastMessageText || "").toLowerCase().includes(q)
     );
   });
 
@@ -58,7 +58,7 @@ export function ChatsView({
         chatId: activeChat.id,
         uid,
         senderName: creatorName,
-        participantIds: activeChat.participantIds,
+        participantIds: activeChat.participantIds || [],
         text: draft
       });
       setDraft("");
@@ -123,14 +123,14 @@ export function ChatsView({
                   onClick={() => setSelectedChatId(chat.id)}
                 >
                   <div className="avatar">
-                    {chat.isGroup ? <Users size={18} /> : chat.title.charAt(0).toUpperCase()}
+                    {chat.isGroup ? <Users size={18} /> : (chat.title || "C").charAt(0).toUpperCase()}
                   </div>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ fontWeight: 600, fontSize: "0.94rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {chat.title}
+                      {chat.title || "Studio Thread"}
                     </div>
                     <div style={{ color: "var(--text-secondary)", fontSize: "0.8rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", marginTop: 2 }}>
-                      {chat.lastMessageText}
+                      {chat.lastMessageText || ""}
                     </div>
                   </div>
                 </button>
@@ -158,9 +158,9 @@ export function ChatsView({
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>{activeChat.title}</div>
+                  <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>{activeChat.title || "Studio Thread"}</div>
                   <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-                    {activeChat.participantIds.length} participants
+                    {(activeChat.participantIds || []).length} participants
                   </div>
                 </div>
                 <span className="badge">{activeChat.isGroup ? "Group" : "Direct"}</span>

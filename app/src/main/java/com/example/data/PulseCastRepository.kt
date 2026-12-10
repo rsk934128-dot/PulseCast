@@ -1166,6 +1166,12 @@ class PulseCastRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val alreadyEnded = runCatching {
+                docRef.get().await().getString("status") == "ended"
+            }.getOrDefault(false)
+            if (alreadyEnded) {
+                return@runCatching
+            }
             handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             throw e
         }

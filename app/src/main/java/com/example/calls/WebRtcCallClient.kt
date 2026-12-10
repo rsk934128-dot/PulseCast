@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.Camera1Enumerator
 import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
@@ -86,6 +88,9 @@ class WebRtcCallClient(
     private val _isScreenSharing = MutableStateFlow(false)
     val isScreenSharing: StateFlow<Boolean> = _isScreenSharing.asStateFlow()
 
+    private val _cameraError = MutableStateFlow<String?>(null)
+    val cameraError: StateFlow<String?> = _cameraError.asStateFlow()
+
     var eglBase: EglBase? = null
         private set
 
@@ -121,32 +126,26 @@ class WebRtcCallClient(
     private var isVideoEnabled = initialVideoEnabled
 
     fun startIfPermitted() {
-        if (isDisposed || isInitialized) return
+        if (isDisposed) return
         val hasMic = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) return
+        val hasCamera = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic && !hasCamera) return
 
         val ready = runCatching {
-            ensurePeerConnectionFactoryReady()
-            val factory = peerConnectionFactory ?: return
-            val egl = eglBase ?: return
+            if (!ensurePeerConnectionFactoryReady()) return@runCatching false
+            val factory = peerConnectionFactory ?: return@runCatching false
+            val egl = eglBase ?: return@runCatching false
 
-            if (localAudioTrack == null) {
-                val audioConstraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-                }
-                localAudioSource = factory.createAudioSource(audioConstraints)
-                localAudioTrack = factory.createAudioTrack("pulsecast_audio_$selfUid", localAudioSource)?.apply {
-                    setEnabled(!isMuted)
-                }
+            if (hasMic) {
+                ensureAudioInitializedIfPermitted(factory)
             }
-
-            if (isVideoEnabled && !_isScreenSharing.value) {
+            if (isVideoEnabled && hasCamera && !_isScreenSharing.value) {
                 startLocalVideoCaptureIfPermitted(factory, egl)
             }
 
@@ -161,13 +160,66 @@ class WebRtcCallClient(
         _isMediaReady.value = ready
     }
 
+    private fun ensureAudioInitializedIfPermitted(factory: PeerConnectionFactory) {
+        val hasMic = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) return
+        if (audioManager == null) {
+            configureAudioRouting(isSpeakerOn)
+        } else {
+            runCatching { audioManager?.isMicrophoneMute = isMuted }
+        }
+        if (localAudioTrack == null) {
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            }
+            localAudioSource = factory.createAudioSource(audioConstraints)
+            val createdTrack = factory.createAudioTrack("pulsecast_audio_$selfUid", localAudioSource)?.apply {
+                setEnabled(!isMuted)
+            }
+            localAudioTrack = createdTrack
+            if (createdTrack != null) {
+                val streamId = "pulsecast_stream_$selfUid"
+                peerConnections.forEach { (peerId, pc) ->
+                    val audioTransceiver = runCatching {
+                        pc.transceivers.firstOrNull {
+                            it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO
+                        }
+                    }.getOrNull()
+                    if (audioTransceiver != null) {
+                        runCatching { audioTransceiver.sender.setTrack(createdTrack, false) }
+                        if (audioTransceiver.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV &&
+                            audioTransceiver.direction != RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                        ) {
+                            val nextDir = if (audioTransceiver.direction == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY) {
+                                RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                            } else {
+                                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY
+                            }
+                            runCatching { audioTransceiver.direction = nextDir }
+                            createAndSendOffer(peerId, pc)
+                        }
+                    } else {
+                        runCatching { pc.addTrack(createdTrack, listOf(streamId)) }
+                        createAndSendOffer(peerId, pc)
+                    }
+                }
+            }
+        }
+    }
+
     private fun ensurePeerConnectionFactoryReady(): Boolean {
         if (isDisposed) return false
         if (peerConnectionFactory != null && eglBase != null) return true
         return runCatching {
             ensureNativeInitialized(appContext)
             if (audioManager == null) {
-                configureAudioRouting(initialVideoEnabled)
+                configureAudioRouting(isSpeakerOn)
             }
 
             val egl = eglBase ?: EglBase.create().also { eglBase = it }
@@ -194,6 +246,26 @@ class WebRtcCallClient(
         }
     }
 
+    private fun selectBestCaptureFormat(
+        enumerator: CameraEnumerator,
+        deviceName: String
+    ): Triple<Int, Int, Int> {
+        val formats = runCatching { enumerator.getSupportedFormats(deviceName) }.getOrNull().orEmpty()
+        if (formats.isEmpty()) return Triple(640, 480, 24)
+        val best = formats.minByOrNull { format ->
+            val targetPixels = 1280 * 720
+            val diff = kotlin.math.abs(format.width * format.height - targetPixels)
+            val hdPenalty = if (format.width > 1920 || format.height > 1920) 2_000_000 else 0
+            diff + hdPenalty
+        } ?: return Triple(640, 480, 24)
+        val maxFps = (best.framerate.max / 1000).coerceIn(15, 30)
+        return Triple(best.width, best.height, maxFps)
+    }
+
+    private var captureWidth = 640
+    private var captureHeight = 480
+    private var captureFps = 24
+
     private fun startLocalVideoCaptureIfPermitted(factory: PeerConnectionFactory, egl: EglBase) {
         val hasCamera = ContextCompat.checkSelfPermission(
             appContext,
@@ -203,7 +275,8 @@ class WebRtcCallClient(
         val existingCameraTrack = cameraVideoTrack
         if (existingCameraTrack != null) {
             existingCameraTrack.setEnabled(isVideoEnabled)
-            runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+            runCatching { videoCapturer?.startCapture(captureWidth, captureHeight, captureFps) }
+            _cameraError.value = null
             if (!_isScreenSharing.value) {
                 _localVideoTrack.value = existingCameraTrack
                 attachOrReplaceLocalVideoTrack(existingCameraTrack)
@@ -211,30 +284,80 @@ class WebRtcCallClient(
             return
         }
 
-        runCatching {
-            val enumerator = Camera2Enumerator(appContext)
-            val deviceName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-                ?: enumerator.deviceNames.firstOrNull()
-                ?: return
-            val capturer = enumerator.createCapturer(deviceName, null) ?: return
-            val texHelper = SurfaceTextureHelper.create("PulseCastCaptureThread", egl.eglBaseContext)
-            val videoSource = factory.createVideoSource(capturer.isScreencast)
-            capturer.initialize(texHelper, appContext, videoSource.capturerObserver)
-            capturer.startCapture(720, 1280, 24)
-            val track = factory.createVideoTrack("pulsecast_video_$selfUid", videoSource).apply {
-                setEnabled(isVideoEnabled)
+        val enumerators: List<CameraEnumerator> = buildList {
+            if (runCatching { Camera2Enumerator.isSupported(appContext) }.getOrDefault(false)) {
+                add(Camera2Enumerator(appContext))
             }
-            videoCapturer = capturer
-            surfaceTextureHelper = texHelper
-            localVideoSource = videoSource
-            cameraVideoTrack = track
-            if (!_isScreenSharing.value) {
-                _localVideoTrack.value = track
-                attachOrReplaceLocalVideoTrack(track)
-            }
-        }.onFailure {
-            Log.w(TAG, "Could not start WebRTC camera capture: ${it.message}")
+            add(Camera1Enumerator(true))
         }
+
+        var lastFailure: Throwable? = null
+        for (enumerator in enumerators) {
+            val deviceName = runCatching {
+                enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
+                    ?: enumerator.deviceNames.firstOrNull()
+            }.getOrNull() ?: continue
+
+            var localCapturer: CameraVideoCapturer? = null
+            var localTexHelper: SurfaceTextureHelper? = null
+            var localSource: VideoSource? = null
+            var localTrack: VideoTrack? = null
+
+            val started = runCatching {
+                val capturer = enumerator.createCapturer(deviceName, null)
+                    ?: error("No capturer available for $deviceName")
+                localCapturer = capturer
+                val texHelper = SurfaceTextureHelper.create("PulseCastCaptureThread", egl.eglBaseContext)
+                    ?: error("SurfaceTextureHelper creation failed")
+                localTexHelper = texHelper
+                val videoSource = factory.createVideoSource(capturer.isScreencast)
+                localSource = videoSource
+                val (w, h, fps) = selectBestCaptureFormat(enumerator, deviceName)
+                captureWidth = w
+                captureHeight = h
+                captureFps = fps
+                capturer.initialize(texHelper, appContext, videoSource.capturerObserver)
+                capturer.startCapture(w, h, fps)
+                val track = factory.createVideoTrack("pulsecast_video_$selfUid", videoSource).apply {
+                    setEnabled(isVideoEnabled)
+                }
+                localTrack = track
+                videoCapturer = capturer
+                surfaceTextureHelper = texHelper
+                localVideoSource = videoSource
+                cameraVideoTrack = track
+                _cameraError.value = null
+                if (!_isScreenSharing.value) {
+                    _localVideoTrack.value = track
+                    attachOrReplaceLocalVideoTrack(track)
+                }
+                true
+            }.getOrElse { error ->
+                lastFailure = error
+                Log.w(TAG, "Camera capture attempt failed (${enumerator.javaClass.simpleName}): ${error.message}")
+                runCatching { localTrack?.dispose() }
+                runCatching { localCapturer?.stopCapture() }
+                runCatching { localCapturer?.dispose() }
+                runCatching { localSource?.dispose() }
+                runCatching { localTexHelper?.dispose() }
+                false
+            }
+            if (started) return
+        }
+
+        _cameraError.value = lastFailure?.localizedMessage ?: "Camera device is unavailable"
+    }
+
+    fun retryCamera() {
+        if (isDisposed) return
+        _cameraError.value = null
+        isVideoEnabled = true
+        if (!ensurePeerConnectionFactoryReady()) return
+        val factory = peerConnectionFactory ?: return
+        val egl = eglBase ?: return
+        startLocalVideoCaptureIfPermitted(factory, egl)
+        isInitialized = true
+        _isMediaReady.value = true
     }
 
     fun startScreenShare(permissionResultData: Intent): Boolean {
@@ -292,7 +415,7 @@ class WebRtcCallClient(
             if (isVideoEnabled) {
                 cameraVideoTrack?.let {
                     it.setEnabled(true)
-                    runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                    runCatching { videoCapturer?.startCapture(captureWidth, captureHeight, captureFps) }
                     _localVideoTrack.value = it
                 }
             } else {
@@ -314,7 +437,7 @@ class WebRtcCallClient(
         if (isVideoEnabled && factory != null && egl != null) {
             if (cameraVideoTrack != null) {
                 cameraVideoTrack?.setEnabled(true)
-                runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                runCatching { videoCapturer?.startCapture(captureWidth, captureHeight, captureFps) }
                 _localVideoTrack.value = cameraVideoTrack
                 attachOrReplaceLocalVideoTrack(cameraVideoTrack)
             } else {
@@ -426,35 +549,50 @@ class WebRtcCallClient(
                     val pc = getOrCreatePeerConnection(signal.senderId) ?: continue
                     _connectionState.value = RtcConnectionState.CONNECTING
                     val offerDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
-                    pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
-                        override fun onSetSuccess() {
-                            flushPendingCandidates(signal.senderId, pc)
-                            val constraints = MediaConstraints().apply {
-                                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-                            }
-                            pc.createAnswer(object : SimpleSdpObserver("createAnswer") {
-                                override fun onCreateSuccess(answerDesc: SessionDescription?) {
-                                    if (answerDesc == null || isDisposed) return
-                                    pc.setLocalDescription(object : SimpleSdpObserver("setLocalAnswer") {
-                                        override fun onSetSuccess() {
-                                            refreshRemoteVideoTrack()
-                                            scope.launch {
-                                                onSendSignal(
-                                                    signal.senderId,
-                                                    "answer",
-                                                    answerDesc.description,
-                                                    null,
-                                                    null,
-                                                    null
-                                                )
-                                            }
-                                        }
-                                    }, answerDesc)
+                    val applyRemoteOffer = {
+                        pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
+                            override fun onSetSuccess() {
+                                flushPendingCandidates(signal.senderId, pc)
+                                val constraints = MediaConstraints().apply {
+                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
                                 }
-                            }, constraints)
+                                pc.createAnswer(object : SimpleSdpObserver("createAnswer") {
+                                    override fun onCreateSuccess(answerDesc: SessionDescription?) {
+                                        if (answerDesc == null || isDisposed) return
+                                        pc.setLocalDescription(object : SimpleSdpObserver("setLocalAnswer") {
+                                            override fun onSetSuccess() {
+                                                refreshRemoteVideoTrack()
+                                                scope.launch {
+                                                    onSendSignal(
+                                                        signal.senderId,
+                                                        "answer",
+                                                        answerDesc.description,
+                                                        null,
+                                                        null,
+                                                        null
+                                                    )
+                                                }
+                                            }
+                                        }, answerDesc)
+                                    }
+                                }, constraints)
+                            }
+                        }, offerDesc)
+                    }
+                    if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+                        val isPolite = selfUid > signal.senderId
+                        if (!isPolite) {
+                            continue
                         }
-                    }, offerDesc)
+                        pc.setLocalDescription(object : SimpleSdpObserver("rollbackOffer") {
+                            override fun onSetSuccess() {
+                                applyRemoteOffer()
+                            }
+                        }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+                    } else {
+                        applyRemoteOffer()
+                    }
                 }
 
                 "answer" -> {
@@ -631,6 +769,9 @@ class WebRtcCallClient(
 
     fun setCameraEnabled(enabled: Boolean) {
         isVideoEnabled = enabled
+        if (!enabled) {
+            _cameraError.value = null
+        }
         if (_isScreenSharing.value) {
             if (enabled) {
                 stopScreenShare()
@@ -643,14 +784,17 @@ class WebRtcCallClient(
         if (track != null) {
             runCatching { track.setEnabled(enabled) }
             if (enabled) {
-                runCatching { videoCapturer?.startCapture(720, 1280, 24) }
+                runCatching { videoCapturer?.startCapture(captureWidth, captureHeight, captureFps) }
+                _cameraError.value = null
                 _localVideoTrack.value = track
                 attachOrReplaceLocalVideoTrack(track)
             } else {
                 runCatching { videoCapturer?.stopCapture() }
                 _localVideoTrack.value = null
+                attachOrReplaceLocalVideoTrack(null)
             }
-        } else if (enabled && isInitialized) {
+        } else if (enabled) {
+            startIfPermitted()
             val factory = peerConnectionFactory
             val egl = eglBase
             if (factory != null && egl != null) {
@@ -693,6 +837,7 @@ class WebRtcCallClient(
         }
 
         manager.mode = AudioManager.MODE_IN_COMMUNICATION
+        runCatching { manager.isMicrophoneMute = isMuted }
         applySpeakerRouting(speakerByDefault)
     }
 
@@ -721,6 +866,7 @@ class WebRtcCallClient(
 
         _remoteVideoTrack.value = null
         _localVideoTrack.value = null
+        _cameraError.value = null
         _isScreenSharing.value = false
         _isMediaReady.value = false
 

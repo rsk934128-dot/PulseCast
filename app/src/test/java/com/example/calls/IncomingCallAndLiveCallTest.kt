@@ -175,6 +175,39 @@ class IncomingCallAndLiveCallTest {
     }
 
     @Test
+    fun activeVideoCallStage_withoutGrantedPermissions_stillAllowsEndCallAndToggles() {
+        val session = CallSession(
+            id = "PULSE-9902",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-9902",
+            callType = "video",
+            status = "active",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice Vance", "Bob Rivera")
+        )
+        var endedWithDuration: Long? = null
+
+        composeRule.setContent {
+            PulseCastTheme {
+                ActiveCallStage(
+                    session = session,
+                    currentUserId = "uid_bob",
+                    onEndCall = { endedWithDuration = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("active_call_stage").assertIsDisplayed()
+        composeRule.onNodeWithTag("active_call_grant_permissions_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("toggle_camera_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("toggle_mute_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("end_call_button").assertIsDisplayed().performClick()
+
+        assertNotNull(endedWithDuration)
+    }
+
+    @Test
     fun callIncomingCoordinator_selectsFreshCallAndRespectsDismissalAndActiveRoom() {
         val nowMs = 1_750_000_000_000L
         val freshTimestamp = Timestamp(Date(nowMs - 4_000L))

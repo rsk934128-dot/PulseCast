@@ -8,10 +8,6 @@ import android.media.projection.MediaProjectionManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -79,8 +77,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.calls.BackgroundCallReadinessCard
@@ -772,7 +768,6 @@ private fun ActiveCallStageContent(
     peerFallbackName: String? = null
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     var elapsedSec by remember(session.roomCode) { mutableLongStateOf(0L) }
     var isMuted by remember(session.roomCode) { mutableStateOf(false) }
@@ -781,6 +776,7 @@ private fun ActiveCallStageContent(
 
     val hasCameraPerm = permScope.hasCamera
     val hasMicPerm = permScope.hasMicrophone
+    val hasAnyMediaPerm = hasMicPerm || (isCameraEnabled && hasCameraPerm)
 
     val rtcClient = remember(session.roomCode, currentUserId) {
         WebRtcCallClient(
@@ -797,14 +793,22 @@ private fun ActiveCallStageContent(
     }
 
     LaunchedEffect(rtcClient, hasMicPerm, hasCameraPerm, isCameraEnabled) {
-        if (hasMicPerm && currentUserId.isNotBlank()) {
+        if (hasAnyMediaPerm && currentUserId.isNotBlank()) {
             rtcClient.startIfPermitted()
-            rtcClient.setCameraEnabled(isCameraEnabled)
+            rtcClient.setMuted(isMuted)
+            rtcClient.setSpeakerphone(isSpeakerOn)
+            rtcClient.setCameraEnabled(isCameraEnabled && hasCameraPerm)
         }
     }
 
-    LaunchedEffect(rtcClient, session.participantIds, session.status, hasMicPerm) {
-        if (hasMicPerm && currentUserId.isNotBlank()) {
+    LaunchedEffect(isCameraEnabled, hasCameraPerm, permScope.permanentlyDenied) {
+        if (isCameraEnabled && !hasCameraPerm && !permScope.permanentlyDenied) {
+            permScope.requestPermissions()
+        }
+    }
+
+    LaunchedEffect(rtcClient, session.participantIds, session.status, hasAnyMediaPerm) {
+        if (hasAnyMediaPerm && currentUserId.isNotBlank()) {
             rtcClient.syncParticipants(session.participantIds, session.status)
         }
     }
@@ -814,6 +818,7 @@ private fun ActiveCallStageContent(
     val remoteVideoTrack by rtcClient.remoteVideoTrack.collectAsStateWithLifecycle()
     val isMediaReady by rtcClient.isMediaReady.collectAsStateWithLifecycle()
     val isScreenSharing by rtcClient.isScreenSharing.collectAsStateWithLifecycle()
+    val cameraError by rtcClient.cameraError.collectAsStateWithLifecycle()
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -912,6 +917,7 @@ private fun ActiveCallStageContent(
                         tonalElevation = 6.dp,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
+                            .statusBarsPadding()
                             .padding(top = 84.dp, end = 16.dp)
                             .size(width = 112.dp, height = 164.dp)
                     ) {
@@ -936,17 +942,11 @@ private fun ActiveCallStageContent(
                 )
             }
 
-            isCameraEnabled && hasCameraPerm && !isMediaReady -> {
-                CameraXPreview(
-                    useFrontCamera = isFrontCamera,
-                    lifecycleOwner = lifecycleOwner,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-
             else -> {
                 Column(
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -966,17 +966,31 @@ private fun ActiveCallStageContent(
                     )
                     Text(
                         text = when {
+                            cameraError != null && isCameraEnabled -> "Camera error: $cameraError"
+                            isCameraEnabled && !hasCameraPerm -> "Camera permission needed for video"
+                            !hasMicPerm -> "Microphone permission needed to talk"
+                            isCameraEnabled && hasCameraPerm && localVideoTrack == null -> "Starting camera…"
                             session.status == "ringing" -> "Calling $peerDisplayName…"
                             session.callType == "audio" || !isCameraEnabled -> "Live Voice Call · Microphone ${if (isMuted) "Muted" else "Active"}"
                             else -> "Camera Paused"
                         },
                         style = MaterialTheme.typography.titleMedium,
-                        color = if (session.status == "active" && !isMuted) {
+                        color = if (cameraError != null && isCameraEnabled) {
+                            MaterialTheme.colorScheme.error
+                        } else if (session.status == "active" && !isMuted && hasMicPerm) {
                             EmeraldMint
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         }
                     )
+                    if (cameraError != null && isCameraEnabled && hasCameraPerm) {
+                        FilledTonalButton(
+                            onClick = { rtcClient.retryCamera() },
+                            modifier = Modifier.testTag("retry_camera_button")
+                        ) {
+                            Text("Retry Camera")
+                        }
+                    }
                     if ((isCameraEnabled && !hasCameraPerm) || !hasMicPerm) {
                         FilledTonalButton(
                             onClick = {
@@ -1003,6 +1017,7 @@ private fun ActiveCallStageContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .padding(16.dp)
                 .align(Alignment.TopCenter),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1069,93 +1084,110 @@ private fun ActiveCallStageContent(
             }
         }
 
-        // Bottom Controls Bar
+        // Bottom Controls Bar (inset-safe two-row dock so End Call is never squeezed or blocked by system bars)
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(16.dp),
-            color = Color.Black.copy(alpha = 0.80f),
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            color = Color.Black.copy(alpha = 0.84f),
             shape = RoundedCornerShape(24.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                FilledTonalIconButton(
-                    onClick = {
-                        val nextMuted = !isMuted
-                        isMuted = nextMuted
-                        rtcClient.setMuted(nextMuted)
-                    },
-                    modifier = Modifier.size(48.dp).testTag("toggle_mute_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = if (isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                        contentDescription = if (isMuted) "Unmute microphone" else "Mute microphone",
-                        tint = if (isMuted) MaterialTheme.colorScheme.error else Color.White
-                    )
-                }
-
-                FilledTonalIconButton(
-                    onClick = {
-                        val nextEnabled = !isCameraEnabled
-                        rtcClient.setCameraEnabled(nextEnabled)
-                        onToggleCamera()
-                    },
-                    modifier = Modifier.size(48.dp).testTag("toggle_camera_button")
-                ) {
-                    Icon(
-                        imageVector = if (isCameraEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                        contentDescription = if (isCameraEnabled) "Turn camera off" else "Turn camera on"
-                    )
-                }
-
-                FilledTonalIconButton(
-                    onClick = {
-                        val nextSpeaker = !isSpeakerOn
-                        isSpeakerOn = nextSpeaker
-                        rtcClient.setSpeakerphone(nextSpeaker)
-                    },
-                    modifier = Modifier.size(48.dp).testTag("toggle_speaker_button")
-                ) {
-                    Icon(
-                        imageVector = if (isSpeakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                        contentDescription = if (isSpeakerOn) "Switch to earpiece" else "Turn speakerphone on",
-                        tint = if (isSpeakerOn) EmeraldMint else Color.White
-                    )
-                }
-
-                FilledTonalIconButton(
-                    onClick = { toggleScreenShare() },
-                    colors = if (isScreenSharing) {
-                        IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = EmeraldMint,
-                            contentColor = Color(0xFF002114)
-                        )
-                    } else {
-                        IconButtonDefaults.filledTonalIconButtonColors()
-                    },
-                    modifier = Modifier.size(48.dp).testTag("toggle_screen_share_button")
-                ) {
-                    Icon(
-                        imageVector = if (isScreenSharing) Icons.AutoMirrored.Filled.StopScreenShare else Icons.AutoMirrored.Filled.ScreenShare,
-                        contentDescription = stringResource(
-                            if (isScreenSharing) R.string.call_screen_share_stop else R.string.call_screen_share_start
-                        )
-                    )
-                }
-
-                if (isCameraEnabled && hasCameraPerm && !isScreenSharing) {
                     FilledTonalIconButton(
                         onClick = {
-                            isFrontCamera = !isFrontCamera
-                            rtcClient.switchCamera()
+                            if (!hasMicPerm) {
+                                if (permScope.permanentlyDenied) permScope.openAppSettings()
+                                else permScope.requestPermissions()
+                            } else {
+                                val nextMuted = !isMuted
+                                isMuted = nextMuted
+                                rtcClient.setMuted(nextMuted)
+                            }
                         },
-                        modifier = Modifier.size(48.dp).testTag("flip_camera_button")
+                        modifier = Modifier.size(48.dp).testTag("toggle_mute_button")
                     ) {
-                        Icon(Icons.Filled.Cameraswitch, contentDescription = "Switch front or back camera")
+                        Icon(
+                            imageVector = if (isMuted || !hasMicPerm) Icons.Filled.MicOff else Icons.Filled.Mic,
+                            contentDescription = if (isMuted || !hasMicPerm) "Unmute microphone" else "Mute microphone",
+                            tint = if (isMuted || !hasMicPerm) MaterialTheme.colorScheme.error else Color.White
+                        )
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = {
+                            val nextEnabled = !isCameraEnabled
+                            if (nextEnabled && !hasCameraPerm) {
+                                onToggleCamera()
+                                if (permScope.permanentlyDenied) permScope.openAppSettings()
+                                else permScope.requestPermissions()
+                            } else {
+                                rtcClient.setCameraEnabled(nextEnabled)
+                                onToggleCamera()
+                            }
+                        },
+                        modifier = Modifier.size(48.dp).testTag("toggle_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isCameraEnabled && hasCameraPerm) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                            contentDescription = if (isCameraEnabled) "Turn camera off" else "Turn camera on"
+                        )
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = {
+                            val nextSpeaker = !isSpeakerOn
+                            isSpeakerOn = nextSpeaker
+                            rtcClient.setSpeakerphone(nextSpeaker)
+                        },
+                        modifier = Modifier.size(48.dp).testTag("toggle_speaker_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isSpeakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = if (isSpeakerOn) "Switch to earpiece" else "Turn speakerphone on",
+                            tint = if (isSpeakerOn) EmeraldMint else Color.White
+                        )
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = { toggleScreenShare() },
+                        colors = if (isScreenSharing) {
+                            IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = EmeraldMint,
+                                contentColor = Color(0xFF002114)
+                            )
+                        } else {
+                            IconButtonDefaults.filledTonalIconButtonColors()
+                        },
+                        modifier = Modifier.size(48.dp).testTag("toggle_screen_share_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isScreenSharing) Icons.AutoMirrored.Filled.StopScreenShare else Icons.AutoMirrored.Filled.ScreenShare,
+                            contentDescription = stringResource(
+                                if (isScreenSharing) R.string.call_screen_share_stop else R.string.call_screen_share_start
+                            )
+                        )
+                    }
+
+                    if (isCameraEnabled && hasCameraPerm && !isScreenSharing) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                isFrontCamera = !isFrontCamera
+                                rtcClient.switchCamera()
+                            },
+                            modifier = Modifier.size(48.dp).testTag("flip_camera_button")
+                        ) {
+                            Icon(Icons.Filled.Cameraswitch, contentDescription = "Switch front or back camera")
+                        }
                     }
                 }
 
@@ -1165,11 +1197,15 @@ private fun ActiveCallStageContent(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = Color.White
                     ),
-                    shape = CircleShape,
-                    modifier = Modifier.size(56.dp).testTag("end_call_button"),
-                    contentPadding = PaddingValues(0.dp)
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("end_call_button")
                 ) {
                     Icon(Icons.Filled.CallEnd, contentDescription = "End call")
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("End Call", style = MaterialTheme.typography.titleSmall)
                 }
             }
         }
@@ -1210,51 +1246,6 @@ private fun WebRtcVideoSurface(
 
     AndroidView(
         factory = { renderer },
-        modifier = modifier
-    )
-}
-
-@Composable
-private fun CameraXPreview(
-    useFrontCamera: Boolean,
-    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val previewView = remember { PreviewView(context) }
-
-    DisposableEffect(useFrontCamera, lifecycleOwner) {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = ContextCompat.getMainExecutor(context)
-        var providerRef: ProcessCameraProvider? = null
-        cameraProviderFuture.addListener({
-            try {
-                val cameraProvider = cameraProviderFuture.get()
-                providerRef = cameraProvider
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
-                val selector = if (useFrontCamera) {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
-                } else {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                }
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
-            } catch (_: Exception) {
-            }
-        }, executor)
-
-        onDispose {
-            try {
-                providerRef?.unbindAll()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    AndroidView(
-        factory = { previewView },
         modifier = modifier
     )
 }

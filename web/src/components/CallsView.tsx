@@ -402,35 +402,74 @@ export function CallsView({
       autoGainControl: true
     };
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
-        video: wantVideo
-      });
-      setMediaError(null);
-      return stream;
-    } catch (primaryErr) {
-      logAudioIssue("getUserMedia(primary)", primaryErr, audioConstraints);
+    if (wantVideo) {
+      const videoAttempts: Array<{ constraints: MediaStreamConstraints; label: string }> = [
+        {
+          label: "primary_facing_user",
+          constraints: { audio: audioConstraints, video: { facingMode: "user" } }
+        },
+        {
+          label: "unconstrained_av",
+          constraints: { audio: true, video: true }
+        }
+      ];
+      for (const attempt of videoAttempts) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(attempt.constraints);
+          setCameraOff(stream.getVideoTracks().length === 0);
+          setMediaError(null);
+          return stream;
+        } catch (err) {
+          logAudioIssue(`getUserMedia(${attempt.label})`, err, attempt.constraints.audio);
+        }
+      }
+
+      const audioOnlyAttempts: MediaStreamConstraints[] = [
+        { audio: audioConstraints, video: false },
+        { audio: true, video: false }
+      ];
+      for (const constraints of audioOnlyAttempts) {
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia(constraints);
+          setCameraOff(true);
+          setMediaError("Camera was unavailable; continuing with microphone audio.");
+          return audioOnly;
+        } catch (audioErr) {
+          logAudioIssue("getUserMedia(audioFallback)", audioErr, constraints.audio);
+        }
+      }
+
       try {
-        const audioOnly = await navigator.mediaDevices.getUserMedia({
-          audio: audioConstraints,
-          video: false
-        });
+        const videoOnly = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+        setCameraOff(false);
+        setMediaError("Microphone was unavailable; camera video is active.");
+        return videoOnly;
+      } catch (videoOnlyErr) {
+        logAudioIssue("getUserMedia(videoOnlyFallback)", videoOnlyErr);
+      }
+
+      setCameraOff(true);
+      setMediaError("Camera and microphone access denied. Allow permissions and tap Retry.");
+      return null;
+    }
+
+    const audioOnlyAttempts: MediaStreamConstraints[] = [
+      { audio: audioConstraints, video: false },
+      { audio: true, video: false }
+    ];
+    for (const constraints of audioOnlyAttempts) {
+      try {
+        const audioOnly = await navigator.mediaDevices.getUserMedia(constraints);
         setCameraOff(true);
-        setMediaError(
-          wantVideo
-            ? "Camera permission was unavailable; continuing with microphone audio."
-            : null
-        );
+        setMediaError(null);
         return audioOnly;
       } catch (audioErr) {
-        logAudioIssue("getUserMedia(audioFallback)", audioErr, audioConstraints);
-        setMediaError(
-          "Microphone permission was not granted. Allow mic access and tap Retry Mic & Camera."
-        );
-        return null;
+        logAudioIssue("getUserMedia(audioCall)", audioErr, constraints.audio);
       }
     }
+
+    setMediaError("Microphone permission was not granted. Allow mic access and tap Retry.");
+    return null;
   };
 
   // Capture local audio/video when entering an activeCall
@@ -458,6 +497,9 @@ export function CallsView({
       if (stream) {
         stream.getAudioTracks().forEach((track) => {
           track.enabled = true;
+        });
+        stream.getVideoTracks().forEach((track) => {
+          track.enabled = wantVideo;
         });
         localStreamRef.current = stream;
         if (recordingSessionRef.current) {
@@ -891,6 +933,13 @@ export function CallsView({
           if (!pc) continue;
           setRtcStatus("connecting");
           try {
+            if (pc.signalingState !== "stable") {
+              const isPolite = uid > signal.senderId;
+              if (!isPolite) {
+                continue;
+              }
+              await pc.setLocalDescription({ type: "rollback" });
+            }
             await pc.setRemoteDescription(
               new RTCSessionDescription({ type: "offer", sdp: signal.sdp })
             );
@@ -1160,23 +1209,37 @@ export function CallsView({
       .find((t) => t.readyState === "live");
     if (camTrack) {
       camTrack.enabled = !next;
+      if (next && localVideoRef.current) {
+        localVideoRef.current.srcObject = null;
+      }
+      setMediaReadyTick((t) => t + 1);
     } else if (!next && activeCallRef.current) {
       void (async () => {
         if (!navigator.mediaDevices?.getUserMedia) return;
-        try {
-          const camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-          const newCamTrack = camStream.getVideoTracks()[0];
-          if (!newCamTrack) return;
-          if (localStreamRef.current) {
-            localStreamRef.current.addTrack(newCamTrack);
-          } else {
-            localStreamRef.current = camStream;
+        const camAttempts: MediaStreamConstraints[] = [
+          { video: { facingMode: "user" }, audio: false },
+          { video: true, audio: false }
+        ];
+        for (const constraints of camAttempts) {
+          try {
+            const camStream = await navigator.mediaDevices.getUserMedia(constraints);
+            const newCamTrack = camStream.getVideoTracks()[0];
+            if (!newCamTrack) continue;
+            if (localStreamRef.current) {
+              localStreamRef.current.addTrack(newCamTrack);
+            } else {
+              localStreamRef.current = camStream;
+            }
+            setMediaError(null);
+            await replaceOrAddLocalVideoTrack(newCamTrack);
+            return;
+          } catch {
+            // Try fallback constraint
           }
-          await replaceOrAddLocalVideoTrack(newCamTrack);
-        } catch {
-          setCameraOff(true);
-          onNotify("Camera permission was unavailable.");
         }
+        setCameraOff(true);
+        setMediaError("Camera permission was unavailable.");
+        onNotify("Camera permission was unavailable.");
       })();
     }
   };
@@ -1399,18 +1462,21 @@ export function CallsView({
   const handleEndCall = async () => {
     if (!activeCall) return;
     const target = activeCall;
+    const finalElapsed = elapsedSec;
+    callAudio.stopIncomingRingtone();
+    callAudio.stopOutgoingRingback();
     onActiveCallChange(null);
     cleanupWebRtc();
     try {
-      await endCallSession(target.id, elapsedSec);
-      onNotify(`Call ended (${formatDuration(elapsedSec)}).`);
+      await endCallSession(target.id || target.roomCode, finalElapsed);
+      onNotify(`Call ended (${formatDuration(finalElapsed)}).`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to close room.");
     }
   };
 
   const activePeerId = activeCall
-    ? activeCall.participantIds.find((id) => id !== uid) || activeCall.hostId
+    ? (activeCall.participantIds || []).find((id) => id !== uid) || activeCall.hostId
     : null;
   const activePeerProfile = activePeerId ? creatorsById.get(activePeerId) || null : null;
   const fallbackPeerName =
@@ -1423,7 +1489,7 @@ export function CallsView({
 
   const callerId = activeCall ? activeCall.hostId : null;
   const receiverId = activeCall
-    ? activeCall.participantIds.find((id) => id !== activeCall.hostId) ||
+    ? (activeCall.participantIds || []).find((id) => id !== activeCall.hostId) ||
       (activeCall.hostId !== uid ? uid : null)
     : null;
 
@@ -1445,11 +1511,13 @@ export function CallsView({
   const activePeerUser = useUser(activePeerId, activePeerProfile, fallbackPeerName);
   const activePeerName = activePeerUser.displayName;
   activePeerNameRef.current = activePeerName;
+  const hasLiveLocalVideo = Boolean(
+    isScreenSharing ||
+      (!cameraOff &&
+        localStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live"))
+  );
   const hasVisibleVideoStage = Boolean(
-    activeCall &&
-      (hasRemoteVideo ||
-        isScreenSharing ||
-        (activeCall.callType !== "audio" && !cameraOff && !mediaError))
+    activeCall && (hasRemoteVideo || hasLiveLocalVideo)
   );
 
   return (
@@ -1606,8 +1674,8 @@ export function CallsView({
                   {activeCall.status === "ringing"
                     ? `RINGING ${activePeerName.toUpperCase()}...`
                     : rtcStatus === "connected"
-                    ? `CONNECTED LIVE · ${activeCall.callType.toUpperCase()}`
-                    : `${rtcStatus.toUpperCase()} · ${activeCall.callType.toUpperCase()}`}
+                    ? `CONNECTED LIVE · ${(activeCall.callType || "video").toUpperCase()}`
+                    : `${rtcStatus.toUpperCase()} · ${(activeCall.callType || "video").toUpperCase()}`}
                 </span>
                 {isScreenSharing && (
                   <span
@@ -1679,17 +1747,18 @@ export function CallsView({
                 autoPlay
                 playsInline
               />
-            ) : isScreenSharing || (activeCall.callType !== "audio" && !cameraOff && !mediaError) ? (
+            ) : hasLiveLocalVideo ? (
               <video
                 ref={localVideoRef}
                 className="camera-preview"
                 autoPlay
                 muted
                 playsInline
+                style={{ transform: isScreenSharing ? undefined : "scaleX(-1)" }}
               />
             ) : null}
 
-            {hasRemoteVideo && (isScreenSharing || (activeCall.callType !== "audio" && !cameraOff)) && (
+            {hasRemoteVideo && hasLiveLocalVideo && (
               <video
                 ref={localVideoRef}
                 autoPlay
@@ -1704,7 +1773,8 @@ export function CallsView({
                   objectFit: "cover",
                   borderRadius: 14,
                   border: "2px solid var(--border-accent)",
-                  background: "#050810"
+                  background: "#050810",
+                  transform: isScreenSharing ? undefined : "scaleX(-1)"
                 }}
               />
             )}
@@ -2115,7 +2185,7 @@ export function CallsView({
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {sessions.map((s) => {
-              const peerId = s.participantIds.find((id) => id !== uid) || s.hostId;
+              const peerId = (s.participantIds || []).find((id) => id !== uid) || s.hostId;
               const peerProfile = creatorsById.get(peerId) || creatorsById.get(s.hostId) || null;
               const isIncomingRinging = s.status === "ringing" && s.hostId !== uid;
               const peerName =
@@ -2123,7 +2193,8 @@ export function CallsView({
                 (s.hostId !== uid
                   ? s.hostName
                   : s.participantNames?.find((n) => n && n !== s.hostName)) ||
-                s.hostName;
+                s.hostName ||
+                "PulseCast Peer";
               const peerOnline = peerProfile
                 ? resolveIsUserOnline(peerProfile.isOnline, peerProfile.lastActiveAt, peerProfile.updatedAt)
                 : s.status !== "ended";
@@ -2157,10 +2228,10 @@ export function CallsView({
                     />
                     <div>
                       <div style={{ fontWeight: 700 }}>
-                        {peerName} · {s.callType.toUpperCase()}
+                        {peerName} · {(s.callType || "video").toUpperCase()}
                       </div>
                       <div style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: 2 }}>
-                        {s.roomCode} · Duration: {formatDuration(s.durationSec)}
+                        {s.roomCode} · Duration: {formatDuration(s.durationSec ?? 0)}
                       </div>
                     </div>
                   </div>
