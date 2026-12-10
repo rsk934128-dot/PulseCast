@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -426,9 +427,10 @@ private fun PulseCastMainShell(
         val useRail = maxWidth >= 600.dp
 
         Box(modifier = Modifier.fillMaxSize()) {
-            Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                topBar = {
+            if (activeCall == null) {
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
                     TopAppBar(
                         title = {
                             Text(
@@ -508,10 +510,11 @@ private fun PulseCastMainShell(
                             onSignedOut = {},
                             modifier = Modifier.weight(1f)
                         )
-                        PulseTab.ADMIN -> if (isAdmin) {
-                            AdminPanelScreen(viewModel = viewModel, modifier = Modifier.weight(1f))
-                        } else {
-                            VideoFeedScreen(viewModel = viewModel, modifier = Modifier.weight(1f))
+                            PulseTab.ADMIN -> if (isAdmin) {
+                                AdminPanelScreen(viewModel = viewModel, modifier = Modifier.weight(1f))
+                            } else {
+                                VideoFeedScreen(viewModel = viewModel, modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -552,6 +555,12 @@ private fun PulseCastMainShell(
                     peerPhotoUrl = peerCreator?.photoUrl,
                     peerAvatarBase64 = peerCreator?.avatarBase64,
                     peerFallbackName = peerCreator?.displayName
+                )
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 72.dp, start = 16.dp, end = 16.dp)
                 )
             } else {
                 val displayIncomingCall = incomingCall ?: serviceIncomingCall ?: pendingIncomingPreview

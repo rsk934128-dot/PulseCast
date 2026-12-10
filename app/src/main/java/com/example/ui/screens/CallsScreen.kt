@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -889,16 +891,27 @@ private fun ActiveCallStageContent(
             "${session.status.uppercase()} · ${formatDuration(elapsedSec)}"
     }
 
+    val showLocalVideoSurface = (isScreenSharing || (isCameraEnabled && hasCameraPerm)) &&
+        localVideoTrack != null
+    val hasActiveVideoSurface = rtcClient.eglBase != null &&
+        (remoteVideoTrack != null || showLocalVideoSurface)
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.surfaceVariant
+            .then(
+                if (hasActiveVideoSurface) {
+                    Modifier.background(Color.Transparent)
+                } else {
+                    Modifier.background(
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background,
+                                MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        )
                     )
-                )
+                }
             )
             .testTag("active_call_stage")
     ) {
@@ -909,17 +922,23 @@ private fun ActiveCallStageContent(
                     eglContext = rtcClient.eglBase!!.eglBaseContext,
                     mirror = false,
                     isOverlay = false,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("webrtc_remote_video_surface")
                 )
-                if ((isScreenSharing || (isCameraEnabled && hasCameraPerm)) && localVideoTrack != null) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        tonalElevation = 6.dp,
+                if (showLocalVideoSurface) {
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
                             .padding(top = 84.dp, end = 16.dp)
                             .size(width = 112.dp, height = 164.dp)
+                            .border(
+                                width = 1.5.dp,
+                                color = Color.White.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("local_video_pip_surface")
                     ) {
                         WebRtcVideoSurface(
                             videoTrack = localVideoTrack!!,
@@ -932,13 +951,15 @@ private fun ActiveCallStageContent(
                 }
             }
 
-            (isScreenSharing || (isCameraEnabled && hasCameraPerm)) && localVideoTrack != null && rtcClient.eglBase != null -> {
+            showLocalVideoSurface && rtcClient.eglBase != null -> {
                 WebRtcVideoSurface(
                     videoTrack = localVideoTrack!!,
                     eglContext = rtcClient.eglBase!!.eglBaseContext,
                     mirror = if (isScreenSharing) false else isFrontCamera,
                     isOverlay = false,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("webrtc_local_video_surface")
                 )
             }
 
@@ -1230,8 +1251,7 @@ private fun WebRtcVideoSurface(
         }
     }
 
-    DisposableEffect(renderer, videoTrack, mirror) {
-        renderer.setMirror(mirror)
+    DisposableEffect(renderer, videoTrack) {
         videoTrack.addSink(renderer)
         onDispose {
             runCatching { videoTrack.removeSink(renderer) }
@@ -1244,8 +1264,13 @@ private fun WebRtcVideoSurface(
         }
     }
 
-    AndroidView(
-        factory = { renderer },
-        modifier = modifier
-    )
+    key(renderer) {
+        AndroidView(
+            factory = { renderer },
+            update = { view ->
+                view.setMirror(mirror)
+            },
+            modifier = modifier
+        )
+    }
 }

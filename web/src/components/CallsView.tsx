@@ -184,9 +184,11 @@ export function CallsView({
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteVideoOnlyStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const offeredPeersRef = useRef<Set<string>>(new Set());
+  const pendingOfferPeersRef = useRef<Set<string>>(new Set());
   const processedSignalIdsRef = useRef<Set<string>>(new Set());
   const signalChainRef = useRef<Promise<void>>(Promise.resolve());
   const recordingSessionRef = useRef<ActiveRecordingSession | null>(null);
@@ -280,6 +282,7 @@ export function CallsView({
         pc.onicecandidate = null;
         pc.oniceconnectionstatechange = null;
         pc.onconnectionstatechange = null;
+        pc.onsignalingstatechange = null;
         pc.ontrack = null;
         pc.close();
       } catch {
@@ -289,6 +292,7 @@ export function CallsView({
     peerConnectionsRef.current.clear();
     pendingCandidatesRef.current.clear();
     offeredPeersRef.current.clear();
+    pendingOfferPeersRef.current.clear();
     processedSignalIdsRef.current.clear();
     signalChainRef.current = Promise.resolve();
 
@@ -307,6 +311,7 @@ export function CallsView({
       remoteStreamRef.current.getTracks().forEach((t) => t.stop());
       remoteStreamRef.current = null;
     }
+    remoteVideoOnlyStreamRef.current = null;
     if (localVideoRef.current) localVideoRef.current.srcObject = null;
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
@@ -570,11 +575,24 @@ export function CallsView({
       remoteStream.getAudioTracks().forEach((track) => {
         track.enabled = true;
       });
-      if (remoteVideoRef.current && remoteStream.getVideoTracks().length > 0) {
-        if (remoteVideoRef.current.srcObject !== remoteStream) {
-          remoteVideoRef.current.srcObject = remoteStream;
+      const liveRemoteVideos = remoteStream.getVideoTracks().filter((t) => t.readyState === "live");
+      if (remoteVideoRef.current && liveRemoteVideos.length > 0) {
+        let videoOnly = remoteVideoOnlyStreamRef.current;
+        const currentIds = videoOnly
+          ? videoOnly.getVideoTracks().map((t) => t.id).join(",")
+          : "";
+        const nextIds = liveRemoteVideos.map((t) => t.id).join(",");
+        if (!videoOnly || currentIds !== nextIds) {
+          videoOnly = new MediaStream(liveRemoteVideos);
+          remoteVideoOnlyStreamRef.current = videoOnly;
+        }
+        remoteVideoRef.current.muted = true;
+        if (remoteVideoRef.current.srcObject !== videoOnly) {
+          remoteVideoRef.current.srcObject = videoOnly;
         }
         remoteVideoRef.current.play().catch(() => {});
+      } else if (remoteVideoRef.current && liveRemoteVideos.length === 0) {
+        remoteVideoRef.current.srcObject = null;
       }
       if (remoteAudioRef.current) {
         remoteAudioRef.current.muted = false;
@@ -667,22 +685,7 @@ export function CallsView({
         }
       }
       if (activeCall.status === "active") {
-        try {
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: true
-          });
-          await pc.setLocalDescription(offer);
-          await sendCallSignal({
-            callId: activeCall.roomCode,
-            senderId: uid,
-            recipientId: peerId,
-            type: "offer",
-            sdp: offer.sdp || ""
-          });
-        } catch {
-          // Ignore transient renegotiation failure
-        }
+        await sendOfferWithQueue(peerId, pc, activeCall.roomCode);
       }
     }
 
@@ -703,6 +706,52 @@ export function CallsView({
     return observeCallSignals(activeCall.roomCode, uid, setSignals);
   }, [activeCall?.roomCode, activeCall?.status, uid]);
 
+  const syncRemoteVideoPresence = () => {
+    const hasIncomingVideoTransceiver = Array.from(peerConnectionsRef.current.values()).some((conn) =>
+      conn.getTransceivers().some((t) => {
+        const track = t.receiver?.track;
+        if (!track || track.kind !== "video" || track.readyState !== "live") return false;
+        const dir = t.currentDirection || t.direction;
+        return dir !== "inactive" && dir !== "sendonly";
+      })
+    );
+    const hasLiveTrack = Boolean(
+      remoteStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")
+    );
+    setHasRemoteVideo(hasIncomingVideoTransceiver || hasLiveTrack);
+  };
+
+  const sendOfferWithQueue = async (
+    peerId: string,
+    pc: RTCPeerConnection,
+    callRoomCode: string
+  ) => {
+    if (pc.signalingState !== "stable") {
+      pendingOfferPeersRef.current.add(peerId);
+      return;
+    }
+    try {
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true
+      });
+      if (pc.signalingState !== "stable") {
+        pendingOfferPeersRef.current.add(peerId);
+        return;
+      }
+      await pc.setLocalDescription(offer);
+      await sendCallSignal({
+        callId: callRoomCode,
+        senderId: uid,
+        recipientId: peerId,
+        type: "offer",
+        sdp: offer.sdp || ""
+      });
+    } catch {
+      pendingOfferPeersRef.current.add(peerId);
+    }
+  };
+
   const getOrCreatePeerConnection = (
     peerId: string,
     callRoomCode: string,
@@ -718,25 +767,33 @@ export function CallsView({
       ?.getVideoTracks()
       .find((t) => t.readyState === "live");
 
-    if (stream && stream.getTracks().length > 0) {
-      stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
-      if (screenVideoTrack && screenStreamRef.current) {
-        pc.addTrack(screenVideoTrack, screenStreamRef.current);
-      } else {
-        stream.getVideoTracks().forEach((track) => pc.addTrack(track, stream));
-      }
-    } else {
-      if (screenVideoTrack && screenStreamRef.current) {
-        pc.addTrack(screenVideoTrack, screenStreamRef.current);
-      }
-      try {
+    let addedAudio = false;
+    let addedVideo = false;
+    if (stream) {
+      stream.getAudioTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+        addedAudio = true;
+      });
+    }
+    if (screenVideoTrack && screenStreamRef.current) {
+      pc.addTrack(screenVideoTrack, screenStreamRef.current);
+      addedVideo = true;
+    } else if (stream) {
+      stream.getVideoTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+        addedVideo = true;
+      });
+    }
+
+    try {
+      if (!addedAudio) {
         pc.addTransceiver("audio", { direction: "recvonly" });
-        if (callType !== "audio" && !screenVideoTrack) {
-          pc.addTransceiver("video", { direction: "recvonly" });
-        }
-      } catch {
-        // Ignore on older browsers
       }
+      if (!addedVideo && callType !== "audio") {
+        pc.addTransceiver("video", { direction: "recvonly" });
+      }
+    } catch {
+      // Ignore on older browsers
     }
 
     pc.onicecandidate = (event) => {
@@ -775,26 +832,14 @@ export function CallsView({
 
     pc.oniceconnectionstatechange = syncConnectionState;
     pc.onconnectionstatechange = syncConnectionState;
-
-    const syncRemoteVideoPresence = () => {
-      const hasIncomingVideoTransceiver = Array.from(peerConnectionsRef.current.values()).some((conn) =>
-        conn.getTransceivers().some(
-          (t) =>
-            t.receiver?.track?.kind === "video" &&
-            (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv") &&
-            t.receiver.track.readyState === "live" &&
-            !t.receiver.track.muted
-        )
-      );
-      if (hasIncomingVideoTransceiver) {
-        setHasRemoteVideo(true);
-      } else {
-        const hasLiveUnmutedTrack = Boolean(
-          remoteStreamRef.current
-            ?.getVideoTracks()
-            .some((t) => t.readyState === "live" && !t.muted)
-        );
-        setHasRemoteVideo(hasLiveUnmutedTrack);
+    pc.onsignalingstatechange = () => {
+      if (pc.signalingState === "stable") {
+        syncRemoteVideoPresence();
+        if (pendingOfferPeersRef.current.has(peerId)) {
+          pendingOfferPeersRef.current.delete(peerId);
+          const room = activeCallRef.current?.roomCode || callRoomCode;
+          void sendOfferWithQueue(peerId, pc, room);
+        }
       }
     };
 
@@ -815,18 +860,20 @@ export function CallsView({
           setHasRemoteVideo(true);
           setMediaReadyTick((t) => t + 1);
         };
-        event.track.onmute = () => {
-          syncRemoteVideoPresence();
-        };
         event.track.onended = () => {
           syncRemoteVideoPresence();
+          setMediaReadyTick((t) => t + 1);
         };
         setHasRemoteVideo(true);
       } else if (remoteStream.getVideoTracks().some((t) => t.readyState === "live")) {
         setHasRemoteVideo(true);
       }
-      if (remoteVideoRef.current && remoteStream.getVideoTracks().length > 0) {
-        remoteVideoRef.current.srcObject = remoteStream;
+      const liveVideos = remoteStream.getVideoTracks().filter((t) => t.readyState === "live");
+      if (remoteVideoRef.current && liveVideos.length > 0) {
+        const videoOnly = new MediaStream(liveVideos);
+        remoteVideoOnlyStreamRef.current = videoOnly;
+        remoteVideoRef.current.muted = true;
+        remoteVideoRef.current.srcObject = videoOnly;
         remoteVideoRef.current.play().catch(() => {});
       }
       if (remoteAudioRef.current) {
@@ -946,14 +993,7 @@ export function CallsView({
             await flushPendingCandidates(signal.senderId, pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            const hasIncomingVideo = Array.from(peerConnectionsRef.current.values()).some((conn) =>
-              conn.getTransceivers().some(
-                (t) =>
-                  t.receiver?.track?.kind === "video" &&
-                  (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv")
-              )
-            );
-            setHasRemoteVideo(hasIncomingVideo);
+            syncRemoteVideoPresence();
             await sendCallSignal({
               callId: callSnapshot.roomCode,
               senderId: uid,
@@ -972,14 +1012,7 @@ export function CallsView({
               new RTCSessionDescription({ type: "answer", sdp: signal.sdp })
             );
             await flushPendingCandidates(signal.senderId, pc);
-            const hasIncomingVideo = Array.from(peerConnectionsRef.current.values()).some((conn) =>
-              conn.getTransceivers().some(
-                (t) =>
-                  t.receiver?.track?.kind === "video" &&
-                  (t.currentDirection === "recvonly" || t.currentDirection === "sendrecv")
-              )
-            );
-            setHasRemoteVideo(hasIncomingVideo);
+            syncRemoteVideoPresence();
           } catch {
             // Ignore transient SDP errors
           }
@@ -1085,22 +1118,7 @@ export function CallsView({
       }
 
       if (needsRenegotiation && callSnapshot?.status === "active") {
-        try {
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: true
-          });
-          await pc.setLocalDescription(offer);
-          await sendCallSignal({
-            callId: callSnapshot.roomCode,
-            senderId: uid,
-            recipientId: peerId,
-            type: "offer",
-            sdp: offer.sdp || ""
-          });
-        } catch {
-          // Ignore transient renegotiation failure
-        }
+        await sendOfferWithQueue(peerId, pc, callSnapshot.roomCode);
       }
     }
     setMediaReadyTick((t) => t + 1);
@@ -1745,6 +1763,7 @@ export function CallsView({
                 ref={remoteVideoRef}
                 className="camera-preview"
                 autoPlay
+                muted
                 playsInline
               />
             ) : hasLiveLocalVideo ? (

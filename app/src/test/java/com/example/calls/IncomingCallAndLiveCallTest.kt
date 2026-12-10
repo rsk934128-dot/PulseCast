@@ -304,4 +304,43 @@ class IncomingCallAndLiveCallTest {
         assertEquals(null, CallIncomingCoordinator.getPersistedSignedInUid(app))
         assertFalse(CallIncomingCoordinator.isPersistedAlertsEnabled(app))
     }
+
+    @Test
+    fun activeVideoCallStage_withGrantedPermissions_rendersControlsAndTogglesCameraSafely() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        shadowOf(app).grantPermissions(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA
+        )
+
+        val session = CallSession(
+            id = "PULSE-9903",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-9903",
+            callType = "video",
+            status = "active",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice Vance", "Bob Rivera")
+        )
+        var endedWithDuration: Long? = null
+
+        composeRule.setContent {
+            PulseCastTheme {
+                ActiveCallStage(
+                    session = session,
+                    currentUserId = "uid_bob",
+                    onEndCall = { endedWithDuration = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("active_call_stage").assertIsDisplayed()
+        composeRule.onNodeWithTag("toggle_camera_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("toggle_camera_button").performClick()
+        composeRule.onNodeWithTag("toggle_mute_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("end_call_button").assertIsDisplayed().performClick()
+
+        assertNotNull(endedWithDuration)
+    }
 }
