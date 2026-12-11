@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Edit3, Film, LogOut, Play, Plus, Save, Trash2 } from "lucide-react";
 import { updateCreatorProfile, updateUserPreferences, deleteVideo } from "../repository";
 import { formatDuration, toThumbnailDataUrl } from "../mediaUtils";
-import type { CreatorProfile, PublishedVideo, UserAccount } from "../types";
+import type { CreatorProfile, PublishedVideo, RegisteredDevice, UserAccount } from "../types";
 
 interface ProfileViewProps {
   uid: string;
@@ -11,9 +11,11 @@ interface ProfileViewProps {
   fallbackDisplayName: string;
   account: UserAccount | null;
   creator: CreatorProfile | null;
+  myDevice?: RegisteredDevice | null;
   myVideos: PublishedVideo[];
   onWatchVideo: (video: PublishedVideo) => void;
   onOpenUpload: () => void;
+  onToggleRemoteReady?: (ready: boolean) => void;
   onSignOut: () => void;
   onNotify: (msg: string) => void;
 }
@@ -25,9 +27,11 @@ export function ProfileView({
   fallbackDisplayName,
   account,
   creator,
+  myDevice,
   myVideos,
   onWatchVideo,
   onOpenUpload,
+  onToggleRemoteReady,
   onSignOut,
   onNotify
 }: ProfileViewProps) {
@@ -258,6 +262,16 @@ export function ProfileView({
             />
             HD video streaming default
           </label>
+          {myDevice && onToggleRemoteReady && (
+            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={myDevice.remoteStudioReady}
+                onChange={(e) => onToggleRemoteReady(e.target.checked)}
+              />
+              Allow Admin remote camera &amp; mic requests ({myDevice.deviceName})
+            </label>
+          )}
         </div>
       </section>
 

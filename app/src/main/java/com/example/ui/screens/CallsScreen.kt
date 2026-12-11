@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
 import android.media.projection.MediaProjectionManager
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.automirrored.filled.StopScreenShare
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
@@ -63,7 +66,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -771,10 +773,13 @@ private fun ActiveCallStageContent(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    var elapsedSec by remember(session.roomCode) { mutableLongStateOf(0L) }
+    var activeStartedAtElapsedMs by remember(session.roomCode) {
+        mutableLongStateOf(if (session.status == "active") SystemClock.elapsedRealtime() else 0L)
+    }
     var isMuted by remember(session.roomCode) { mutableStateOf(false) }
     var isFrontCamera by remember(session.roomCode) { mutableStateOf(true) }
     var isSpeakerOn by remember(session.roomCode) { mutableStateOf(session.callType != "audio") }
+    var fitVideoToScreen by remember(session.roomCode) { mutableStateOf(true) }
 
     val hasCameraPerm = permScope.hasCamera
     val hasMicPerm = permScope.hasMicrophone
@@ -855,16 +860,22 @@ private fun ActiveCallStageContent(
     }
 
     LaunchedEffect(session.roomCode, session.status) {
-        if (session.status == "active") {
-            while (true) {
-                delay(1000L)
-                elapsedSec += 1L
-            }
+        if (session.status == "active" && activeStartedAtElapsedMs == 0L) {
+            activeStartedAtElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    val computeElapsedSec: () -> Long = {
+        val startedAt = activeStartedAtElapsedMs
+        if (startedAt > 0L) {
+            ((SystemClock.elapsedRealtime() - startedAt) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
         }
     }
 
     BackHandler {
-        onEndCall(elapsedSec)
+        onEndCall(computeElapsedSec())
     }
 
     val peerDisplayName = remember(session, currentUserId, peerFallbackName) {
@@ -878,23 +889,23 @@ private fun ActiveCallStageContent(
             }
     }
 
-    val statusText = when {
-        session.status == "ringing" ->
-            stringResource(R.string.call_status_ringing_peer)
-        rtcState == RtcConnectionState.CONNECTED ->
-            "${stringResource(R.string.call_status_connected_live)} · ${formatDuration(elapsedSec)}"
-        rtcState == RtcConnectionState.CONNECTING ->
-            "${stringResource(R.string.call_status_connecting)} · ${formatDuration(elapsedSec)}"
-        rtcState == RtcConnectionState.RECONNECTING ->
-            "${stringResource(R.string.call_status_reconnecting)} · ${formatDuration(elapsedSec)}"
-        else ->
-            "${session.status.uppercase()} · ${formatDuration(elapsedSec)}"
-    }
-
     val showLocalVideoSurface = (isScreenSharing || (isCameraEnabled && hasCameraPerm)) &&
         localVideoTrack != null
-    val hasActiveVideoSurface = rtcClient.eglBase != null &&
-        (remoteVideoTrack != null || showLocalVideoSurface)
+    val primaryVideoTrack = remoteVideoTrack ?: if (showLocalVideoSurface) localVideoTrack else null
+    val hasActiveVideoSurface = rtcClient.eglBase != null && primaryVideoTrack != null
+
+    DisposableEffect(context, hasActiveVideoSurface) {
+        val window = (context as? Activity)?.window
+        val previousBackground = window?.decorView?.background
+        if (hasActiveVideoSurface && window != null) {
+            window.setBackgroundDrawable(ColorDrawable(0xFF050810.toInt()))
+        }
+        onDispose {
+            if (hasActiveVideoSurface && window != null) {
+                window.setBackgroundDrawable(previousBackground)
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -916,23 +927,33 @@ private fun ActiveCallStageContent(
             .testTag("active_call_stage")
     ) {
         when {
-            remoteVideoTrack != null && rtcClient.eglBase != null -> {
+            primaryVideoTrack != null && rtcClient.eglBase != null -> {
+                val eglContext = rtcClient.eglBase!!.eglBaseContext
+                val isShowingRemote = remoteVideoTrack != null
+                val primaryMirror = if (isShowingRemote || isScreenSharing) false else isFrontCamera
+                val primaryScaling = if (fitVideoToScreen) {
+                    RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                } else {
+                    RendererCommon.ScalingType.SCALE_ASPECT_FILL
+                }
                 WebRtcVideoSurface(
-                    videoTrack = remoteVideoTrack!!,
-                    eglContext = rtcClient.eglBase!!.eglBaseContext,
-                    mirror = false,
+                    videoTrack = primaryVideoTrack,
+                    eglContext = eglContext,
+                    mirror = primaryMirror,
+                    scalingType = primaryScaling,
                     isOverlay = false,
                     modifier = Modifier
                         .fillMaxSize()
-                        .testTag("webrtc_remote_video_surface")
+                        .testTag(if (isShowingRemote) "webrtc_remote_video_surface" else "webrtc_local_video_surface")
                 )
-                if (showLocalVideoSurface) {
+                if (isShowingRemote && showLocalVideoSurface) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
                             .padding(top = 84.dp, end = 16.dp)
                             .size(width = 112.dp, height = 164.dp)
+                            .clip(RoundedCornerShape(16.dp))
                             .border(
                                 width = 1.5.dp,
                                 color = Color.White.copy(alpha = 0.55f),
@@ -942,25 +963,14 @@ private fun ActiveCallStageContent(
                     ) {
                         WebRtcVideoSurface(
                             videoTrack = localVideoTrack!!,
-                            eglContext = rtcClient.eglBase!!.eglBaseContext,
+                            eglContext = eglContext,
                             mirror = if (isScreenSharing) false else isFrontCamera,
+                            scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
                             isOverlay = true,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
-            }
-
-            showLocalVideoSurface && rtcClient.eglBase != null -> {
-                WebRtcVideoSurface(
-                    videoTrack = localVideoTrack!!,
-                    eglContext = rtcClient.eglBase!!.eglBaseContext,
-                    mirror = if (isScreenSharing) false else isFrontCamera,
-                    isOverlay = false,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("webrtc_local_video_surface")
-                )
             }
 
             else -> {
@@ -1054,15 +1064,10 @@ private fun ActiveCallStageContent(
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White
                     )
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (rtcState == RtcConnectionState.CONNECTED || session.status == "active") {
-                            EmeraldMint
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                        modifier = Modifier.testTag("active_call_status_label")
+                    ActiveCallStatusLabel(
+                        sessionStatus = session.status,
+                        rtcState = rtcState,
+                        activeStartedAtElapsedMs = activeStartedAtElapsedMs
                     )
                     if (isScreenSharing) {
                         Row(
@@ -1088,20 +1093,46 @@ private fun ActiveCallStageContent(
                 }
             }
 
-            FilledTonalIconButton(
-                onClick = {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, "Join my PulseCast call! Room code: ${session.roomCode}")
-                    }
-                    context.startActivity(Intent.createChooser(shareIntent, "Invite to Call"))
-                },
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = Color.Black.copy(alpha = 0.68f),
-                    contentColor = Color.White
-                )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Filled.Share, contentDescription = "Share room code")
+                if (hasActiveVideoSurface) {
+                    FilledTonalIconButton(
+                        onClick = { fitVideoToScreen = !fitVideoToScreen },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color.Black.copy(alpha = 0.68f),
+                            contentColor = if (fitVideoToScreen) EmeraldMint else Color.White
+                        ),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("toggle_video_scaling_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AspectRatio,
+                            contentDescription = stringResource(
+                                if (fitVideoToScreen) R.string.call_video_fill_screen
+                                else R.string.call_video_fit_screen
+                            )
+                        )
+                    }
+                }
+                FilledTonalIconButton(
+                    onClick = {
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, "Join my PulseCast call! Room code: ${session.roomCode}")
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Invite to Call"))
+                    },
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.68f),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = "Share room code")
+                }
             }
         }
 
@@ -1213,7 +1244,7 @@ private fun ActiveCallStageContent(
                 }
 
                 Button(
-                    onClick = { onEndCall(elapsedSec) },
+                    onClick = { onEndCall(computeElapsedSec()) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = Color.White
@@ -1234,19 +1265,76 @@ private fun ActiveCallStageContent(
 }
 
 @Composable
+private fun ActiveCallStatusLabel(
+    sessionStatus: String,
+    rtcState: RtcConnectionState,
+    activeStartedAtElapsedMs: Long
+) {
+    var elapsedSec by remember(sessionStatus, activeStartedAtElapsedMs) {
+        mutableLongStateOf(
+            if (sessionStatus == "active" && activeStartedAtElapsedMs > 0L) {
+                ((SystemClock.elapsedRealtime() - activeStartedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        )
+    }
+
+    LaunchedEffect(sessionStatus, activeStartedAtElapsedMs) {
+        if (sessionStatus == "active" && activeStartedAtElapsedMs > 0L) {
+            while (true) {
+                delay(1000L)
+                elapsedSec = ((SystemClock.elapsedRealtime() - activeStartedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    val statusText = when {
+        sessionStatus == "ringing" ->
+            stringResource(R.string.call_status_ringing_peer)
+        rtcState == RtcConnectionState.CONNECTED ->
+            "${stringResource(R.string.call_status_connected_live)} · ${formatDuration(elapsedSec)}"
+        rtcState == RtcConnectionState.CONNECTING ->
+            "${stringResource(R.string.call_status_connecting)} · ${formatDuration(elapsedSec)}"
+        rtcState == RtcConnectionState.RECONNECTING ->
+            "${stringResource(R.string.call_status_reconnecting)} · ${formatDuration(elapsedSec)}"
+        else ->
+            "${sessionStatus.uppercase()} · ${formatDuration(elapsedSec)}"
+    }
+
+    Text(
+        text = statusText,
+        style = MaterialTheme.typography.labelMedium,
+        color = if (rtcState == RtcConnectionState.CONNECTED || sessionStatus == "active") {
+            EmeraldMint
+        } else {
+            MaterialTheme.colorScheme.primary
+        },
+        modifier = Modifier.testTag("active_call_status_label")
+    )
+}
+
+private class SurfaceRenderState {
+    var mirror: Boolean? = null
+    var scalingType: RendererCommon.ScalingType? = null
+}
+
+@Composable
 private fun WebRtcVideoSurface(
     videoTrack: VideoTrack,
     eglContext: EglBase.Context,
     mirror: Boolean,
+    scalingType: RendererCommon.ScalingType,
     isOverlay: Boolean,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val renderState = remember { SurfaceRenderState() }
     val renderer = remember(eglContext, isOverlay) {
         SurfaceViewRenderer(context).apply {
             init(eglContext, null)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setEnableHardwareScaler(true)
+            setScalingType(scalingType)
+            setEnableHardwareScaler(false)
             setZOrderMediaOverlay(isOverlay)
         }
     }
@@ -1255,6 +1343,7 @@ private fun WebRtcVideoSurface(
         videoTrack.addSink(renderer)
         onDispose {
             runCatching { videoTrack.removeSink(renderer) }
+            runCatching { renderer.clearImage() }
         }
     }
 
@@ -1264,13 +1353,18 @@ private fun WebRtcVideoSurface(
         }
     }
 
-    key(renderer) {
-        AndroidView(
-            factory = { renderer },
-            update = { view ->
+    AndroidView(
+        factory = { renderer },
+        update = { view ->
+            if (renderState.mirror != mirror) {
+                renderState.mirror = mirror
                 view.setMirror(mirror)
-            },
-            modifier = modifier
-        )
-    }
+            }
+            if (renderState.scalingType != scalingType) {
+                renderState.scalingType = scalingType
+                view.setScalingType(scalingType)
+            }
+        },
+        modifier = modifier
+    )
 }

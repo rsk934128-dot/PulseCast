@@ -61,6 +61,8 @@ class WebRtcCallClient(
     private val roomCode: String,
     private val selfUid: String,
     private val initialVideoEnabled: Boolean,
+    private val receiveOnly: Boolean = false,
+    private val initialFrontCamera: Boolean = true,
     private val onSendSignal: suspend (
         recipientId: String,
         type: String,
@@ -127,9 +129,25 @@ class WebRtcCallClient(
     private var isMuted = false
     private var isSpeakerOn = initialVideoEnabled
     private var isVideoEnabled = initialVideoEnabled
+    private var isFrontFacingCamera = initialFrontCamera
 
     fun startIfPermitted() {
         if (isDisposed) return
+        if (receiveOnly) {
+            val ready = runCatching {
+                if (!ensurePeerConnectionFactoryReady()) return@runCatching false
+                configureAudioRouting(isSpeakerOn)
+                true
+            }.getOrElse { error ->
+                Log.w(TAG, "Receive-only WebRTC initialization failed: ${error.message}")
+                _connectionState.value = RtcConnectionState.UNAVAILABLE
+                false
+            }
+            isInitialized = ready
+            _isMediaReady.value = ready
+            return
+        }
+
         val hasMic = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
@@ -330,8 +348,12 @@ class WebRtcCallClient(
         var lastFailure: Throwable? = null
         for (enumerator in enumerators) {
             val deviceName = runCatching {
-                enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-                    ?: enumerator.deviceNames.firstOrNull()
+                val names = enumerator.deviceNames
+                if (isFrontFacingCamera) {
+                    names.firstOrNull { enumerator.isFrontFacing(it) } ?: names.firstOrNull()
+                } else {
+                    names.firstOrNull { !enumerator.isFrontFacing(it) } ?: names.firstOrNull()
+                }
             }.getOrNull() ?: continue
 
             var localCapturer: CameraVideoCapturer? = null
@@ -805,7 +827,7 @@ class WebRtcCallClient(
                 val remoteVideo = stream?.videoTracks?.firstOrNull()
                 if (remoteVideo != null && remoteVideo.state() == MediaStreamTrack.State.LIVE) {
                     scope.launch {
-                        _remoteVideoTrack.value = remoteVideo
+                        updateRemoteVideoTrackIfChanged(remoteVideo)
                     }
                 }
             }
@@ -822,7 +844,7 @@ class WebRtcCallClient(
                 val track = receiver?.track()
                 if (track is VideoTrack && track.state() == MediaStreamTrack.State.LIVE) {
                     scope.launch {
-                        _remoteVideoTrack.value = track
+                        updateRemoteVideoTrackIfChanged(track)
                     }
                 }
             }
@@ -831,7 +853,7 @@ class WebRtcCallClient(
                 val track = transceiver?.receiver?.track()
                 if (track is VideoTrack && track.state() == MediaStreamTrack.State.LIVE) {
                     scope.launch {
-                        _remoteVideoTrack.value = track
+                        updateRemoteVideoTrackIfChanged(track)
                     }
                 }
             }
@@ -876,6 +898,19 @@ class WebRtcCallClient(
         applySpeakerRouting(enabled)
     }
 
+    private fun updateRemoteVideoTrackIfChanged(candidate: VideoTrack?) {
+        val current = _remoteVideoTrack.value
+        if (current === candidate) return
+        if (current != null &&
+            candidate != null &&
+            current.id() == candidate.id() &&
+            current.state() == MediaStreamTrack.State.LIVE
+        ) {
+            return
+        }
+        _remoteVideoTrack.value = candidate
+    }
+
     private fun refreshRemoteVideoTrack() {
         val activeTrack = peerConnections.values
             .flatMap { pc -> runCatching { pc.transceivers }.getOrDefault(emptyList()) }
@@ -896,7 +931,7 @@ class WebRtcCallClient(
             }
             ?.receiver
             ?.track() as? VideoTrack
-        _remoteVideoTrack.value = activeTrack
+        updateRemoteVideoTrackIfChanged(activeTrack)
     }
 
     fun setCameraEnabled(enabled: Boolean) {
@@ -946,8 +981,40 @@ class WebRtcCallClient(
     }
 
     fun switchCamera() {
-        if (_isScreenSharing.value) return
-        runCatching { videoCapturer?.switchCamera(null) }
+        if (_isScreenSharing.value || receiveOnly) return
+        val capturer = videoCapturer ?: return
+        runCatching {
+            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                    isFrontFacingCamera = isFrontCamera
+                }
+
+                override fun onCameraSwitchError(errorDescription: String?) {
+                    Log.w(TAG, "Camera switch error: $errorDescription")
+                }
+            })
+        }
+    }
+
+    fun setCameraFacing(front: Boolean) {
+        if (_isScreenSharing.value || receiveOnly) return
+        if (isFrontFacingCamera == front) return
+        val capturer = videoCapturer
+        if (capturer == null) {
+            isFrontFacingCamera = front
+            return
+        }
+        runCatching {
+            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                    isFrontFacingCamera = isFrontCamera
+                }
+
+                override fun onCameraSwitchError(errorDescription: String?) {
+                    Log.w(TAG, "Set camera facing error: $errorDescription")
+                }
+            })
+        }
     }
 
     private fun configureAudioRouting(speakerByDefault: Boolean) {

@@ -51,7 +51,10 @@ class FirebaseStorageVideoUploader(
         mimeType: String?,
         onProgress: (Float) -> Unit
     ): VideoUploadOutcome {
-        val safeMime = mimeType?.takeIf { it.startsWith("video/") } ?: "video/mp4"
+        val normalizedMime = mimeType?.trim()?.lowercase()?.substringBefore(';')?.trim()
+        val safeMime = normalizedMime?.takeIf {
+            it.startsWith("video/") || it.startsWith("audio/")
+        } ?: "video/mp4"
         val extension = extensionForMime(safeMime)
         val objectFileName = "$videoId.$extension"
         val metadata = StorageMetadata.Builder()
@@ -258,12 +261,22 @@ class FirebaseStorageVideoUploader(
                 .build()
         }
 
-        internal fun extensionForMime(safeMime: String): String = when (safeMime.lowercase()) {
-            "video/webm" -> "webm"
-            "video/quicktime" -> "mov"
-            "video/3gpp" -> "3gp"
-            "video/x-matroska" -> "mkv"
-            else -> "mp4"
+        internal fun extensionForMime(safeMime: String): String {
+            val baseMime = safeMime.lowercase().substringBefore(';').trim()
+            return when (baseMime) {
+                "video/webm" -> "webm"
+                "video/quicktime" -> "mov"
+                "video/3gpp" -> "3gp"
+                "video/x-matroska" -> "mkv"
+                "audio/mpeg", "audio/mp3" -> "mp3"
+                "audio/mp4", "audio/x-m4a", "audio/m4a" -> "m4a"
+                "audio/aac", "audio/x-aac" -> "aac"
+                "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+                "audio/ogg", "application/ogg" -> "ogg"
+                "audio/webm" -> "webm"
+                "audio/flac", "audio/x-flac" -> "flac"
+                else -> "mp4"
+            }
         }
 
         fun resolveLocalVideoFile(context: Context, videoId: String): File? {

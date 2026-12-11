@@ -23,11 +23,50 @@ export function toThumbnailDataUrl(base64?: string | null): string | null {
   return `data:image/jpeg;base64,${base64}`;
 }
 
+export function isLikelyAudioFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  if (mime.startsWith("audio/")) return true;
+  return /\.(mp3|m4a|aac|wav|ogg|flac|opus)$/i.test(file.name || "");
+}
+
 export async function extractWebVideoMetadata(file: File): Promise<ExtractedWebVideoMeta> {
+  if (isLikelyAudioFile(file)) {
+    return new Promise((resolve) => {
+      const audio = document.createElement("audio");
+      const objectUrl = URL.createObjectURL(file);
+      let settled = false;
+
+      const finish = (durationSec: number) => {
+        if (settled) return;
+        settled = true;
+        URL.revokeObjectURL(objectUrl);
+        audio.remove();
+        resolve({ durationSec, thumbnailBase64: null });
+      };
+
+      const timeout = window.setTimeout(() => finish(15), 5000);
+      audio.preload = "metadata";
+      audio.onloadedmetadata = () => {
+        window.clearTimeout(timeout);
+        const duration =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? Math.max(1, Math.round(audio.duration))
+            : 15;
+        finish(duration);
+      };
+      audio.onerror = () => {
+        window.clearTimeout(timeout);
+        finish(15);
+      };
+      audio.src = objectUrl;
+    });
+  }
+
   return new Promise((resolve) => {
     const video = document.createElement("video");
     const objectUrl = URL.createObjectURL(file);
     let settled = false;
+    let knownDuration = 15;
 
     const finish = (result: ExtractedWebVideoMeta) => {
       if (settled) return;
@@ -38,7 +77,7 @@ export async function extractWebVideoMetadata(file: File): Promise<ExtractedWebV
     };
 
     const timeout = window.setTimeout(() => {
-      finish({ durationSec: 15, thumbnailBase64: null });
+      finish({ durationSec: knownDuration, thumbnailBase64: null });
     }, 6000);
 
     video.preload = "metadata";
@@ -49,6 +88,7 @@ export async function extractWebVideoMetadata(file: File): Promise<ExtractedWebV
       const duration = Number.isFinite(video.duration) && video.duration > 0
         ? Math.max(1, Math.round(video.duration))
         : 15;
+      knownDuration = duration;
       video.currentTime = Math.min(1, duration / 2);
 
       video.onseeked = () => {
@@ -81,7 +121,7 @@ export async function extractWebVideoMetadata(file: File): Promise<ExtractedWebV
 
     video.onerror = () => {
       window.clearTimeout(timeout);
-      finish({ durationSec: 15, thumbnailBase64: null });
+      finish({ durationSec: knownDuration, thumbnailBase64: null });
     };
 
     video.src = objectUrl;
@@ -95,20 +135,29 @@ export async function encodeImageFileToBase64(file: File): Promise<string | null
     img.onload = () => {
       URL.revokeObjectURL(objectUrl);
       try {
-        const maxDim = 560;
-        const scale = Math.min(maxDim / img.width, maxDim / img.height, 1);
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(null);
-          return;
+        const naturalWidth = img.naturalWidth || img.width || 1;
+        const naturalHeight = img.naturalHeight || img.height || 1;
+        const dimensionSteps = [720, 500, 340];
+        const qualitySteps = [0.75, 0.58, 0.42, 0.3];
+
+        for (const maxDim of dimensionSteps) {
+          const scale = Math.min(maxDim / naturalWidth, maxDim / naturalHeight, 1);
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(naturalHeight * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) continue;
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          for (const quality of qualitySteps) {
+            const dataUrl = canvas.toDataURL("image/jpeg", quality);
+            const base64 = dataUrl.split(",")[1] || "";
+            if (base64.length > 0 && base64.length <= 245000) {
+              resolve(base64);
+              return;
+            }
+          }
         }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
-        const base64 = dataUrl.split(",")[1] || null;
-        resolve(base64 && base64.length <= 185000 ? base64 : null);
+        resolve(null);
       } catch {
         resolve(null);
       }
@@ -120,3 +169,4 @@ export async function encodeImageFileToBase64(file: File): Promise<string | null
     img.src = objectUrl;
   });
 }
+

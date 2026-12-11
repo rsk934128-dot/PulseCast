@@ -74,10 +74,37 @@ class CallNotificationManager(private val context: Context) {
             .setShowBadge(false)
             .build()
 
+        val messageSoundUri = runCatching {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        }.getOrNull()
+
+        val messagesChannel = NotificationChannelCompat.Builder(
+            MESSAGES_CHANNEL_ID,
+            NotificationManagerCompat.IMPORTANCE_HIGH
+        )
+            .setName(appContext.getString(R.string.message_channel_name))
+            .setDescription(appContext.getString(R.string.message_channel_desc))
+            .setVibrationEnabled(true)
+            .setShowBadge(true)
+            .apply {
+                if (messageSoundUri != null) {
+                    setSound(
+                        messageSoundUri,
+                        AudioAttributes.Builder()
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .setLegacyStreamType(AudioManager.STREAM_NOTIFICATION)
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .build()
+                    )
+                }
+            }
+            .build()
+
         runCatching {
             notificationManager.createNotificationChannel(incomingChannel)
             notificationManager.createNotificationChannel(ongoingChannel)
             notificationManager.createNotificationChannel(availabilityChannel)
+            notificationManager.createNotificationChannel(messagesChannel)
         }
     }
 
@@ -314,14 +341,106 @@ class CallNotificationManager(private val context: Context) {
         runCatching { notificationManager.cancel(ONGOING_NOTIFICATION_ID) }
     }
 
+    fun showIncomingMessageNotification(
+        chatId: String,
+        senderName: String,
+        threadTitle: String,
+        messageText: String,
+        isGroup: Boolean = false,
+        senderAvatar: Bitmap? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+        silent: Boolean = false
+    ) {
+        ensureChannels()
+        if (!hasNotificationPermission()) return
+
+        val cleanSender = senderName.trim().ifBlank { appContext.getString(R.string.message_notification_fallback_sender) }
+        val cleanPreview = messageText.trim().ifBlank { "Sent a new message" }
+        val displayTitle = if (isGroup && threadTitle.isNotBlank()) {
+            "$cleanSender · $threadTitle"
+        } else {
+            cleanSender
+        }
+        val notificationId = messageNotificationIdFor(chatId)
+        val soundUri = if (silent) {
+            null
+        } else {
+            runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION) }.getOrNull()
+        }
+
+        val openChatIntent = Intent(appContext, MainActivity::class.java).apply {
+            action = CallActionReceiver.ACTION_OPEN_CHAT
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(CallActionReceiver.EXTRA_CHAT_ID, chatId)
+        }
+        val openChatPendingIntent = PendingIntent.getActivity(
+            appContext,
+            notificationId,
+            openChatIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val senderPerson = Person.Builder()
+            .setName(cleanSender)
+            .apply {
+                if (senderAvatar != null) {
+                    setIcon(IconCompat.createWithBitmap(senderAvatar))
+                }
+            }
+            .build()
+
+        val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
+        if (isGroup && threadTitle.isNotBlank()) {
+            messagingStyle.setConversationTitle(threadTitle)
+            messagingStyle.setGroupConversation(true)
+        }
+        messagingStyle.addMessage(cleanPreview, timestampMs, senderPerson)
+
+        val notification = NotificationCompat.Builder(appContext, MESSAGES_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(displayTitle)
+            .setContentText(cleanPreview)
+            .setStyle(messagingStyle)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setSilent(silent)
+            .apply {
+                if (!silent) {
+                    setDefaults(NotificationCompat.DEFAULT_VIBRATE)
+                }
+                if (soundUri != null) {
+                    setSound(soundUri)
+                }
+                if (senderAvatar != null) {
+                    setLargeIcon(senderAvatar)
+                }
+            }
+            .setContentIntent(openChatPendingIntent)
+            .build()
+
+        runCatching {
+            notificationManager.notify(notificationId, notification)
+        }
+    }
+
+    fun dismissMessageNotification(chatId: String) {
+        if (chatId.isBlank()) return
+        runCatching { notificationManager.cancel(messageNotificationIdFor(chatId)) }
+    }
+
     companion object {
         const val INCOMING_CHANNEL_ID = "pulsecast_incoming_calls"
         const val ONGOING_CHANNEL_ID = "pulsecast_ongoing_calls"
         const val AVAILABILITY_CHANNEL_ID = "pulsecast_call_availability"
+        const val MESSAGES_CHANNEL_ID = "pulsecast_incoming_messages"
         const val INCOMING_NOTIFICATION_ID = 4101
         const val ONGOING_NOTIFICATION_ID = 4102
         const val AVAILABILITY_NOTIFICATION_ID = 4104
         const val RECONNECT_NOTIFICATION_ID = 4105
+        private const val MESSAGE_NOTIFICATION_BASE_ID = 5200
         private const val REQUEST_CONTENT = 1001
         private const val REQUEST_ANSWER = 1002
         private const val REQUEST_DECLINE = 1003
@@ -329,5 +448,8 @@ class CallNotificationManager(private val context: Context) {
         private const val REQUEST_HANGUP = 1005
         private const val REQUEST_AVAILABILITY = 1007
         private const val REQUEST_RECONNECT = 1008
+
+        fun messageNotificationIdFor(chatId: String): Int =
+            MESSAGE_NOTIFICATION_BASE_ID + (chatId.hashCode() and 0x0FFF)
     }
 }

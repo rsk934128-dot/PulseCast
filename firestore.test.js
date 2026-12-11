@@ -549,3 +549,131 @@ test("Admin RBAC: email spoofing fails, verified admin can moderate & manage adm
   await assertFails(bobDb.collection("videos").get());
 });
 
+test("Public shared video links & app_config/public RBAC", async () => {
+  const now = new Date(Date.now() - 1500);
+  const unauthDb = getDb(testEnv.unauthenticatedContext());
+  const aliceDb = getDb(testEnv.authenticatedContext(ALICE_UID));
+  const adminDb = getDb(
+    testEnv.authenticatedContext(SUPER_ADMIN_UID, {
+      email: ADMIN_EMAIL,
+      email_verified: true,
+    })
+  );
+
+  // Alice creates a public video + chunk + comment, and a private draft + chunk
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("shared_pub_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      title: "Shared Studio Live",
+      category: "Music",
+      videoUri: "firestore://videos/shared_pub_1?ext=mp4",
+      visibility: "public",
+      likesCount: 0,
+      commentsCount: 0,
+      durationSec: 60,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("shared_pub_1").collection("media_chunks").doc("chunk_0").set({
+      videoId: "shared_pub_1",
+      authorId: ALICE_UID,
+      index: 0,
+      totalChunks: 1,
+      mimeType: "video/mp4",
+      dataBase64: "AAAAIGZ0eXBpc29t",
+      createdAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("shared_pub_1").collection("comments").doc("c_1").set({
+      videoId: "shared_pub_1",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      text: "Welcome everyone!",
+      createdAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("priv_draft_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      title: "Secret Draft",
+      category: "Vlog",
+      visibility: "private",
+      likesCount: 0,
+      commentsCount: 0,
+      durationSec: 20,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("priv_draft_1").collection("media_chunks").doc("chunk_0").set({
+      videoId: "priv_draft_1",
+      authorId: ALICE_UID,
+      index: 0,
+      totalChunks: 1,
+      mimeType: "video/mp4",
+      dataBase64: "AAAA",
+      createdAt: now,
+    })
+  );
+
+  // Signed-out visitor CAN read the exact public shared video, its media_chunks, and its comments
+  await assertSucceeds(unauthDb.collection("videos").doc("shared_pub_1").get());
+  await assertSucceeds(
+    unauthDb.collection("videos").doc("shared_pub_1").collection("media_chunks")
+      .where("videoId", "==", "shared_pub_1").get()
+  );
+  await assertSucceeds(
+    unauthDb.collection("videos").doc("shared_pub_1").collection("comments")
+      .where("videoId", "==", "shared_pub_1").get()
+  );
+
+  // Signed-out visitor CANNOT list all videos, read private drafts/chunks, or post comments/likes
+  await assertFails(unauthDb.collection("videos").where("visibility", "==", "public").get());
+  await assertFails(unauthDb.collection("videos").doc("priv_draft_1").get());
+  await assertFails(
+    unauthDb.collection("videos").doc("priv_draft_1").collection("media_chunks")
+      .where("videoId", "==", "priv_draft_1").get()
+  );
+  await assertFails(
+    unauthDb.collection("videos").doc("shared_pub_1").collection("comments").doc("c_unauth").set({
+      videoId: "shared_pub_1",
+      authorId: "anon",
+      authorName: "Anon",
+      text: "Blocked",
+      createdAt: now,
+    })
+  );
+
+  // Admin manages /app_config/public webBaseUrl; non-admin cannot write; non-https rejected
+  await assertFails(
+    aliceDb.collection("app_config").doc("public").set({
+      webBaseUrl: "https://pulsecast.vercel.app",
+      updatedBy: ALICE_UID,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("app_config").doc("public").set({
+      webBaseUrl: "http://insecure.example.com",
+      updatedBy: SUPER_ADMIN_UID,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("app_config").doc("public").set({
+      webBaseUrl: "https://pulsecast.vercel.app",
+      updatedBy: SUPER_ADMIN_UID,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(aliceDb.collection("app_config").doc("public").get());
+  await assertFails(unauthDb.collection("app_config").doc("public").get());
+});
+
+

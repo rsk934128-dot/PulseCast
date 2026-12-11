@@ -183,7 +183,11 @@ service cloud.firestore {
     }
 
     match /videos/{videoId} {
-      allow get: if isSignedIn() && isValidId(videoId) && (resource.data.visibility == 'public' || resource.data.authorId == request.auth.uid || isAdmin());
+      allow get: if isValidId(videoId) && (
+        resource == null ||
+        resource.data.visibility == 'public' ||
+        (isSignedIn() && (resource.data.authorId == request.auth.uid || isAdmin()))
+      );
       allow list: if isSignedIn() && (resource.data.visibility == 'public' || resource.data.authorId == request.auth.uid || isAdmin());
 
       allow create: if isSignedIn() &&
@@ -226,21 +230,23 @@ service cloud.firestore {
       }
 
       match /media_chunks/{chunkId} {
-        allow get: if isSignedIn() &&
-                      isValidId(videoId) &&
+        allow get: if isValidId(videoId) &&
                       isValidId(chunkId) &&
                       exists(/databases/$(database)/documents/videos/$(videoId)) &&
                       (get(/databases/$(database)/documents/videos/$(videoId)).data.visibility == 'public' ||
-                       get(/databases/$(database)/documents/videos/$(videoId)).data.authorId == request.auth.uid ||
-                       isAdmin());
+                       (isSignedIn() && (
+                         get(/databases/$(database)/documents/videos/$(videoId)).data.authorId == request.auth.uid ||
+                         isAdmin()
+                       )));
 
-        allow list: if isSignedIn() &&
-                       isValidId(videoId) &&
+        allow list: if isValidId(videoId) &&
                        resource.data.videoId == videoId &&
                        exists(/databases/$(database)/documents/videos/$(videoId)) &&
                        (get(/databases/$(database)/documents/videos/$(videoId)).data.visibility == 'public' ||
-                        get(/databases/$(database)/documents/videos/$(videoId)).data.authorId == request.auth.uid ||
-                        isAdmin());
+                        (isSignedIn() && (
+                          get(/databases/$(database)/documents/videos/$(videoId)).data.authorId == request.auth.uid ||
+                          isAdmin()
+                        )));
 
         allow create: if isSignedIn() &&
                          isValidId(videoId) &&
@@ -279,8 +285,16 @@ service cloud.firestore {
       }
 
       match /comments/{commentId} {
-        allow get: if isSignedIn() && isValidId(videoId) && isValidId(commentId) && exists(/databases/$(database)/documents/videos/$(videoId));
-        allow list: if isSignedIn() && isValidId(videoId) && resource.data.videoId == videoId;
+        allow get: if isValidId(videoId) &&
+                      isValidId(commentId) &&
+                      exists(/databases/$(database)/documents/videos/$(videoId)) &&
+                      (get(/databases/$(database)/documents/videos/$(videoId)).data.visibility == 'public' ||
+                       isSignedIn());
+        allow list: if isValidId(videoId) &&
+                       resource.data.videoId == videoId &&
+                       exists(/databases/$(database)/documents/videos/$(videoId)) &&
+                       (get(/databases/$(database)/documents/videos/$(videoId)).data.visibility == 'public' ||
+                        isSignedIn());
 
         allow create: if isSignedIn() &&
                          isValidId(videoId) &&
@@ -458,6 +472,174 @@ service cloud.firestore {
                           (exists(/databases/$(database)/documents/call_sessions/$(callId)) &&
                            get(/databases/$(database)/documents/call_sessions/$(callId)).data.hostId == request.auth.uid));
       }
+    }
+
+    // 6. Account Device Registry (Owner + Admin visibility only)
+    function isValidRegisteredDevice(data) {
+      return data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 60 &&
+             data.ownerEmail is string && data.ownerEmail.size() <= 254 &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             data.platform is string && data.platform in ['android', 'web'] &&
+             data.isOnline is bool &&
+             data.remoteStudioReady is bool &&
+             isValidTimestamp(data.lastSeenAt) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /devices/{deviceId} {
+      allow get: if isSignedIn() &&
+                    isValidId(deviceId) &&
+                    (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+                       isValidId(deviceId) &&
+                       incoming().keys().hasAll(['deviceId', 'userId', 'ownerName', 'ownerEmail', 'deviceName', 'platform', 'isOnline', 'remoteStudioReady', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['deviceId', 'userId', 'ownerName', 'ownerEmail', 'deviceName', 'platform', 'isOnline', 'remoteStudioReady', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
+                       isValidRegisteredDevice(incoming()) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().userId == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidId(deviceId) &&
+                       existing().userId == request.auth.uid &&
+                       isValidRegisteredDevice(incoming()) &&
+                       incoming().deviceId == existing().deviceId &&
+                       incoming().userId == existing().userId &&
+                       incoming().platform == existing().platform &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'ownerEmail', 'deviceName', 'isOnline', 'remoteStudioReady', 'lastSeenAt', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(deviceId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 7. Admin-Only Remote Device Camera & Microphone Sessions (Explicit Target Consent Required)
+    function isValidRemoteDeviceSession(data) {
+      return data.sessionId is string && data.sessionId.size() >= 4 && data.sessionId.size() <= 64 &&
+             data.adminId is string && data.adminId.size() >= 1 && data.adminId.size() <= 128 &&
+             data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 60 &&
+             data.targetUserId is string && data.targetUserId.size() >= 1 && data.targetUserId.size() <= 128 &&
+             data.targetDeviceId is string && data.targetDeviceId.size() >= 1 && data.targetDeviceId.size() <= 128 &&
+             data.targetDeviceName is string && data.targetDeviceName.size() >= 1 && data.targetDeviceName.size() <= 80 &&
+             data.status is string && data.status in ['pending_approval', 'active', 'ended', 'declined'] &&
+             data.consentGranted is bool &&
+             data.cameraEnabled is bool &&
+             data.micEnabled is bool &&
+             data.cameraFacing is string && data.cameraFacing in ['front', 'back'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /remote_device_sessions/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && (isAdmin() || (resource != null && resource.data.targetUserId == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || resource.data.targetUserId == request.auth.uid);
+
+      allow create: if isAdmin() &&
+                       isValidId(sessionId) &&
+                       incoming().keys().hasAll(['sessionId', 'adminId', 'adminName', 'targetUserId', 'targetDeviceId', 'targetDeviceName', 'status', 'consentGranted', 'cameraEnabled', 'micEnabled', 'cameraFacing', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['sessionId', 'adminId', 'adminName', 'targetUserId', 'targetDeviceId', 'targetDeviceName', 'status', 'consentGranted', 'cameraEnabled', 'micEnabled', 'cameraFacing', 'createdAt', 'updatedAt']) &&
+                       isValidRemoteDeviceSession(incoming()) &&
+                       incoming().sessionId == sessionId &&
+                       incoming().adminId == request.auth.uid &&
+                       incoming().status == 'pending_approval' &&
+                       incoming().consentGranted == false &&
+                       exists(/databases/$(database)/documents/devices/$(incoming().targetDeviceId)) &&
+                       get(/databases/$(database)/documents/devices/$(incoming().targetDeviceId)).data.userId == incoming().targetUserId;
+
+      allow update: if isSignedIn() &&
+                       isValidId(sessionId) &&
+                       isValidRemoteDeviceSession(incoming()) &&
+                       incoming().sessionId == existing().sessionId &&
+                       incoming().adminId == existing().adminId &&
+                       incoming().targetUserId == existing().targetUserId &&
+                       incoming().targetDeviceId == existing().targetDeviceId &&
+                       incoming().createdAt == existing().createdAt && (
+                         (isAdmin() &&
+                          incoming().consentGranted == existing().consentGranted &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['cameraEnabled', 'micEnabled', 'cameraFacing', 'status', 'updatedAt']) &&
+                          (incoming().status == 'ended' ||
+                           (existing().status == 'active' && existing().consentGranted == true && incoming().status == 'active'))) ||
+                         (request.auth.uid == existing().targetUserId &&
+                          incoming().cameraFacing == existing().cameraFacing &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'consentGranted', 'cameraEnabled', 'micEnabled', 'updatedAt']) &&
+                          ((existing().status == 'pending_approval' && incoming().status == 'active' && incoming().consentGranted == true) ||
+                           (existing().status == 'pending_approval' && incoming().status == 'declined' && incoming().consentGranted == false) ||
+                           (incoming().status == 'ended' && incoming().consentGranted == false) ||
+                           (existing().status == 'active' && existing().consentGranted == true && incoming().status == 'active' && incoming().consentGranted == true)))
+                       );
+
+      allow delete: if isAdmin() && isValidId(sessionId);
+
+      function isValidRemoteSignal(data) {
+        return data.sessionId is string && data.sessionId == sessionId &&
+               data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+               data.senderRole is string && data.senderRole in ['admin', 'device'] &&
+               data.recipientRole is string && data.recipientRole in ['admin', 'device'] &&
+               data.senderRole != data.recipientRole &&
+               data.type is string && data.type in ['offer', 'answer', 'candidate'] &&
+               (!('sdp' in data) || data.sdp == null || (data.sdp is string && data.sdp.size() <= 32768)) &&
+               (!('sdpMid' in data) || data.sdpMid == null || (data.sdpMid is string && data.sdpMid.size() <= 64)) &&
+               (!('sdpMLineIndex' in data) || data.sdpMLineIndex == null || (data.sdpMLineIndex is int && data.sdpMLineIndex >= 0 && data.sdpMLineIndex <= 32)) &&
+               (!('candidate' in data) || data.candidate == null || (data.candidate is string && data.candidate.size() <= 2048)) &&
+               isValidTimestamp(data.createdAt);
+      }
+
+      match /signals/{signalId} {
+        allow get, list: if isSignedIn() &&
+                             isValidId(sessionId) &&
+                             exists(/databases/$(database)/documents/remote_device_sessions/$(sessionId)) &&
+                             (isAdmin() ||
+                              get(/databases/$(database)/documents/remote_device_sessions/$(sessionId)).data.targetUserId == request.auth.uid);
+
+        allow create: if isSignedIn() &&
+                         isValidId(sessionId) &&
+                         isValidId(signalId) &&
+                         incoming().keys().hasAll(['sessionId', 'senderId', 'senderRole', 'recipientRole', 'type', 'createdAt']) &&
+                         incoming().keys().hasOnly(['sessionId', 'senderId', 'senderRole', 'recipientRole', 'type', 'sdp', 'sdpMid', 'sdpMLineIndex', 'candidate', 'createdAt']) &&
+                         isValidRemoteSignal(incoming()) &&
+                         incoming().senderId == request.auth.uid &&
+                         exists(/databases/$(database)/documents/remote_device_sessions/$(sessionId)) &&
+                         get(/databases/$(database)/documents/remote_device_sessions/$(sessionId)).data.status == 'active' &&
+                         get(/databases/$(database)/documents/remote_device_sessions/$(sessionId)).data.consentGranted == true &&
+                         ((incoming().senderRole == 'admin' && isAdmin()) ||
+                          (incoming().senderRole == 'device' &&
+                           get(/databases/$(database)/documents/remote_device_sessions/$(sessionId)).data.targetUserId == request.auth.uid));
+
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(sessionId) &&
+                         isValidId(signalId) &&
+                         (existing().senderId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 8. Public App Configuration (Shareable Web Domain Registry)
+    function isValidPublicAppConfig(data) {
+      return data.webBaseUrl is string &&
+             data.webBaseUrl.size() >= 8 &&
+             data.webBaseUrl.size() <= 256 &&
+             data.webBaseUrl.matches('^https://[^\\s/$.?#].[^\\s]*$') &&
+             data.updatedBy is string &&
+             data.updatedBy.size() >= 1 &&
+             data.updatedBy.size() <= 128 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && configId == 'public';
+      allow list: if false;
+
+      allow create, update: if isAdmin() &&
+                               configId == 'public' &&
+                               incoming().keys().hasAll(['webBaseUrl', 'updatedBy', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['webBaseUrl', 'updatedBy', 'updatedAt']) &&
+                               isValidPublicAppConfig(incoming()) &&
+                               incoming().updatedBy == request.auth.uid;
+
+      allow delete: if isAdmin() && configId == 'public';
     }
   }
 }

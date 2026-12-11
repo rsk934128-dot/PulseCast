@@ -843,6 +843,42 @@ class WebCallAudioController {
       this.outgoingTimer = null;
     }
   }
+
+  playMessageTone() {
+    if (this.activeIncomingCallId) return;
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate([120, 60, 120]);
+      } catch {
+        // Ignore vibrate errors on unsupported browsers
+      }
+    }
+
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const triggerChime = (runningCtx: AudioContext) => {
+      this.scheduleDualTone(runningCtx, 587.33, 880, 110, 0.14);
+      window.setTimeout(() => {
+        if (this.ctx === runningCtx && runningCtx.state === "running") {
+          this.scheduleDualTone(runningCtx, 783.99, 1046.5, 170, 0.14);
+        }
+      }, 135);
+    };
+
+    if (ctx.state === "running") {
+      this.syncContextState(ctx);
+      triggerChime(ctx);
+      return;
+    }
+
+    void this.activateWithRetry({ fromUserGesture: false, maxRetries: 1 }).then((ok) => {
+      const currentCtx = this.ensureContext();
+      if (ok && currentCtx && currentCtx.state === "running") {
+        triggerChime(currentCtx);
+      }
+    });
+  }
 }
 
 export const callAudio = new WebCallAudioController();

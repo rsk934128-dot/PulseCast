@@ -141,6 +141,8 @@ if (hasWebFirebaseConfig) {
     authInstance = getAuth(appInstance);
     dbInstance = getFirestore(appInstance, firebaseWebConfig.databaseId);
     storageInstance = getStorage(appInstance);
+    storageInstance.maxUploadRetryTime = 10_000;
+    storageInstance.maxOperationRetryTime = 10_000;
   } catch (err) {
     initErrorMessage = err instanceof Error ? err.message : "Failed to initialize Firebase Web SDK.";
     console.error("PulseCast Firebase init error:", err);

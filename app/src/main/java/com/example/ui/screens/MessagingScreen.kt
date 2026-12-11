@@ -1,13 +1,19 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,19 +23,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
@@ -62,14 +72,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.data.ChatMessage
 import com.example.data.ChatThread
 import com.example.data.CreatorProfile
@@ -148,6 +165,7 @@ fun MessagingScreen(
                 onNavigateToCall()
             },
             onViewCreatorProfile = { uid, name -> viewModel.openCreatorProfile(uid, name) },
+            onShowNotice = { msg -> viewModel.showSnackbar(msg) },
             modifier = modifier
         )
     } else {
@@ -206,6 +224,7 @@ private fun ChatConversationScreen(
     onSendVoice: (Long) -> Unit,
     onStartCall: (String) -> Unit,
     onViewCreatorProfile: ((String, String?) -> Unit)? = null,
+    onShowNotice: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -230,6 +249,8 @@ private fun ChatConversationScreen(
                 val base64 = encodeUriImageToBase64(context, uri)
                 if (base64 != null) {
                     onSendImage(base64, "Shared photo")
+                } else {
+                    onShowNotice(context.getString(R.string.chat_photo_encode_error))
                 }
             }
         }
@@ -276,6 +297,7 @@ private fun ChatConversationScreen(
         onPlayVoice = { voiceRecorder.playLastOrStop {} },
         onStartCall = onStartCall,
         onViewCreatorProfile = onViewCreatorProfile,
+        onShowNotice = onShowNotice,
         modifier = modifier
     )
 }
@@ -297,9 +319,29 @@ internal fun ChatConversationContent(
     onPlayVoice: () -> Unit,
     onStartCall: (String) -> Unit,
     modifier: Modifier = Modifier,
-    onViewCreatorProfile: ((String, String?) -> Unit)? = null
+    onViewCreatorProfile: ((String, String?) -> Unit)? = null,
+    onCopyMessage: ((String) -> Unit)? = null,
+    onShowNotice: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
     var messageDraft by remember { mutableStateOf("") }
+    var fullScreenPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var copiedMessageId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(copiedMessageId) {
+        if (copiedMessageId != null) {
+            delay(2000L)
+            copiedMessageId = null
+        }
+    }
+    val handleCopyText: (String, String) -> Unit = { messageId, textToCopy ->
+        if (textToCopy.isNotBlank()) {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("PulseCast Message", textToCopy))
+            copiedMessageId = messageId
+            onCopyMessage?.invoke(textToCopy)
+            onShowNotice(context.getString(R.string.chat_message_copied))
+        }
+    }
     val peerIds = remember(chat.participantIds, currentUserId) {
         chat.participantIds.filter { it != currentUserId }
     }
@@ -412,6 +454,7 @@ internal fun ChatConversationContent(
                     MessageBubble(
                         message = msg,
                         isMine = msg.senderId == currentUserId,
+                        isCopied = copiedMessageId == msg.id,
                         senderIsOnline = senderIsOnline,
                         senderPhotoUrl = senderProfile?.photoUrl,
                         senderAvatarBase64 = senderProfile?.avatarBase64,
@@ -420,6 +463,8 @@ internal fun ChatConversationContent(
                         } else {
                             null
                         },
+                        onCopyText = { text -> handleCopyText(msg.id, text) },
+                        onImageClick = { bmp -> fullScreenPhotoBitmap = bmp },
                         onPlayVoice = onPlayVoice
                     )
                 }
@@ -484,23 +529,79 @@ internal fun ChatConversationContent(
             }
         }
     }
+
+    fullScreenPhotoBitmap?.let { previewBitmap ->
+        Dialog(
+            onDismissRequest = { fullScreenPhotoBitmap = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.94f))
+                    .clickable { fullScreenPhotoBitmap = null }
+                    .testTag("chat_photo_fullscreen_dialog"),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = previewBitmap.asImageBitmap(),
+                    contentDescription = "Full photo preview",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    contentScale = ContentScale.Fit
+                )
+                IconButton(
+                    onClick = { fullScreenPhotoBitmap = null },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.6f))
+                        .testTag("chat_photo_fullscreen_close")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.chat_close_photo),
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
     isMine: Boolean,
+    isCopied: Boolean = false,
     senderIsOnline: Boolean,
     senderPhotoUrl: String? = null,
     senderAvatarBase64: String? = null,
     onAvatarClick: (() -> Unit)? = null,
+    onCopyText: (String) -> Unit = {},
+    onImageClick: (Bitmap) -> Unit = {},
     onPlayVoice: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
+    val copyableText = message.text.trim()
+
     if (message.messageType == "call_event") {
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(50)
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.combinedClickable(
+                    onLongClick = {
+                        if (copyableText.isNotEmpty()) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onCopyText(copyableText)
+                        }
+                    },
+                    onClick = {}
+                )
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -552,7 +653,18 @@ private fun MessageBubble(
                 bottomStart = if (isMine) 18.dp else 4.dp,
                 bottomEnd = if (isMine) 4.dp else 18.dp
             ),
-            modifier = Modifier.widthIn(max = 276.dp)
+            modifier = Modifier
+                .widthIn(max = 276.dp)
+                .combinedClickable(
+                    onLongClick = {
+                        if (copyableText.isNotEmpty()) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onCopyText(copyableText)
+                        }
+                    },
+                    onClick = {}
+                )
+                .testTag("message_bubble_${message.id}")
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 if (!isMine) {
@@ -563,7 +675,8 @@ private fun MessageBubble(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                 }
-                if (message.messageType == "image") {
+                val hasImageContent = message.messageType == "image" || !message.imageBase64.isNullOrBlank()
+                if (hasImageContent) {
                     val bmp = remember(message.imageBase64) { decodeBase64ToBitmap(message.imageBase64) }
                     if (bmp != null) {
                         Image(
@@ -571,10 +684,37 @@ private fun MessageBubble(
                             contentDescription = "Shared photo",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(160.dp)
-                                .clip(RoundedCornerShape(12.dp)),
+                                .heightIn(min = 140.dp, max = 220.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onImageClick(bmp) }
+                                .testTag("message_image_${message.id}"),
                             contentScale = ContentScale.Crop
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    } else if (message.messageType == "image") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Image,
+                                    contentDescription = null,
+                                    tint = contentColor.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.chat_photo_unavailable),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = contentColor.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
@@ -596,23 +736,59 @@ private fun MessageBubble(
                         )
                     }
                 } else if (message.text.isNotBlank()) {
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = contentColor
-                    )
-                }
-                if (isMine) {
-                    Row(
-                        modifier = Modifier.align(Alignment.End).padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.DoneAll,
-                            contentDescription = if (message.isRead) "Read" else "Sent",
-                            tint = if (message.isRead) MaterialTheme.colorScheme.primary else contentColor.copy(alpha = 0.6f),
-                            modifier = Modifier.size(14.dp)
+                    SelectionContainer {
+                        Text(
+                            text = message.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor
                         )
+                    }
+                }
+                if (copyableText.isNotEmpty() || isMine) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (copyableText.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onCopyText(copyableText) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("copy_message_${message.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isCopied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                                    contentDescription = stringResource(R.string.chat_copy_message),
+                                    tint = if (isCopied) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        contentColor.copy(alpha = 0.65f)
+                                    },
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                if (isCopied) {
+                                    Text(
+                                        text = "Copied",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                        if (isMine) {
+                            Icon(
+                                imageVector = Icons.Filled.DoneAll,
+                                contentDescription = if (message.isRead) "Read" else "Sent",
+                                tint = if (message.isRead) MaterialTheme.colorScheme.primary else contentColor.copy(alpha = 0.6f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
                 }
             }

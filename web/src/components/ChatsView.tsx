@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare, Plus, Search, Send, Users, X } from "lucide-react";
+import { Bell, Check, Copy, Image as ImageIcon, MessageSquare, Mic, Plus, Search, Send, Users, X } from "lucide-react";
+import { callAudio } from "../callAudio";
+import { encodeImageFileToBase64, formatDuration, toThumbnailDataUrl } from "../mediaUtils";
 import { createChatThread, observeMessages, sendMessage } from "../repository";
 import type { ChatMessage, ChatThread, CreatorProfile } from "../types";
 
@@ -8,7 +10,36 @@ interface ChatsViewProps {
   creatorName: string;
   chats: ChatThread[];
   creators: CreatorProfile[];
+  selectedChatId?: string | null;
+  onSelectChatId?: (chatId: string | null) => void;
   onNotify: (msg: string) => void;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below when Clipboard API is restricted
+  }
+
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export function ChatsView({
@@ -16,17 +47,54 @@ export function ChatsView({
   creatorName,
   chats,
   creators,
+  selectedChatId: controlledSelectedChatId,
+  onSelectChatId,
   onNotify
 }: ChatsViewProps) {
   const [search, setSearch] = useState("");
-  const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
+  const [internalSelectedChatId, setInternalSelectedChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
+  const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
+    typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported"
+  );
   const endRef = useRef<HTMLDivElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const activeChat = chats.find((c) => c.id === selectedChatId) || chats[0] || null;
+  const effectiveSelectedChatId =
+    controlledSelectedChatId !== undefined ? controlledSelectedChatId : internalSelectedChatId;
+
+  const selectChat = (chatId: string | null) => {
+    void callAudio.unlock();
+    if (onSelectChatId) {
+      onSelectChatId(chatId);
+    } else {
+      setInternalSelectedChatId(chatId);
+    }
+  };
+
+  const requestChatAlertsPermission = () => {
+    void callAudio.unlock();
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (Notification.permission === "default") {
+      void Notification.requestPermission()
+        .then((perm) => {
+          setNotifPermission(perm);
+          if (perm === "granted") {
+            onNotify("Message sound & browser notifications enabled.");
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  const activeChat = chats.find((c) => c.id === effectiveSelectedChatId) || chats[0] || null;
 
   useEffect(() => {
     if (!activeChat) {
@@ -40,6 +108,14 @@ export function ChatsView({
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const filteredChats = chats.filter((chat) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
@@ -52,6 +128,7 @@ export function ChatsView({
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeChat || !draft.trim()) return;
+    requestChatAlertsPermission();
     setSending(true);
     try {
       await sendMessage({
@@ -69,6 +146,56 @@ export function ChatsView({
     }
   };
 
+  const handlePickPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !activeChat) return;
+
+    setSending(true);
+    try {
+      const encoded = await encodeImageFileToBase64(file);
+      if (!encoded) {
+        onNotify("Could not prepare this photo. Please try a smaller image.");
+        return;
+      }
+      const caption = draft.trim() || "Shared photo";
+      await sendMessage({
+        chatId: activeChat.id,
+        uid,
+        senderName: creatorName,
+        participantIds: activeChat.participantIds || [],
+        messageType: "image",
+        text: caption,
+        imageBase64: encoded
+      });
+      if (draft.trim()) {
+        setDraft("");
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to send photo.");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCopyMessage = async (msg: ChatMessage) => {
+    const value = (msg.text || "").trim();
+    if (!value) return;
+    const ok = await copyTextToClipboard(value);
+    if (!ok) {
+      onNotify("Could not copy message automatically. Select the text to copy.");
+      return;
+    }
+    setCopiedId(msg.id);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedId((prev) => (prev === msg.id ? null : prev));
+    }, 1800);
+    onNotify("Message copied.");
+  };
+
   return (
     <div>
       <div className="page-header">
@@ -78,10 +205,29 @@ export function ChatsView({
             Real-time 1-on-1 and group conversations synced with PulseCast Android.
           </p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setShowNewModal(true)}>
-          <Plus size={18} />
-          New Chat
-        </button>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          {notifPermission === "default" && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={requestChatAlertsPermission}
+            >
+              <Bell size={16} />
+              Enable Alerts
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              requestChatAlertsPermission();
+              setShowNewModal(true);
+            }}
+          >
+            <Plus size={18} />
+            New Chat
+          </button>
+        </div>
       </div>
 
       <div className="chats-layout">
@@ -120,7 +266,7 @@ export function ChatsView({
                   key={chat.id}
                   type="button"
                   className={`chat-row ${activeChat?.id === chat.id ? "active" : ""}`}
-                  onClick={() => setSelectedChatId(chat.id)}
+                  onClick={() => selectChat(chat.id)}
                 >
                   <div className="avatar">
                     {chat.isGroup ? <Users size={18} /> : (chat.title || "C").charAt(0).toUpperCase()}
@@ -174,10 +320,64 @@ export function ChatsView({
                 ) : (
                   messages.map((msg) => {
                     const mine = msg.senderId === uid;
+                    const imageUrl = !brokenImageIds[msg.id] ? toThumbnailDataUrl(msg.imageBase64) : null;
+                    const isImageMsg = msg.messageType === "image" || Boolean(msg.imageBase64?.trim());
+                    const hasText = Boolean((msg.text || "").trim());
+                    const isCopied = copiedId === msg.id;
+
                     return (
                       <div key={msg.id} className={`msg-bubble ${mine ? "mine" : ""}`}>
                         {!mine && <div className="msg-sender">{msg.senderName}</div>}
-                        <div>{msg.text}</div>
+
+                        {imageUrl ? (
+                          <button
+                            type="button"
+                            className="msg-image-btn"
+                            onClick={() => setPreviewPhotoUrl(imageUrl)}
+                            title="View full photo"
+                            aria-label="View full photo"
+                          >
+                            <img
+                              src={imageUrl}
+                              alt={msg.text || "Shared photo"}
+                              className="msg-image"
+                              onError={() =>
+                                setBrokenImageIds((prev) => ({ ...prev, [msg.id]: true }))
+                              }
+                            />
+                          </button>
+                        ) : isImageMsg ? (
+                          <div className="msg-photo-fallback">Photo unavailable</div>
+                        ) : null}
+
+                        {msg.messageType === "voice" && (
+                          <div className="msg-voice-chip">
+                            <Mic size={14} />
+                            <span>
+                              Voice note{" "}
+                              {typeof msg.voiceDurationSec === "number" && msg.voiceDurationSec > 0
+                                ? `(${formatDuration(msg.voiceDurationSec)})`
+                                : ""}
+                            </span>
+                          </div>
+                        )}
+
+                        {hasText && <div className="msg-text">{msg.text}</div>}
+
+                        {hasText && (
+                          <div className="msg-bubble-footer">
+                            <button
+                              type="button"
+                              className={`msg-copy-btn ${isCopied ? "copied" : ""}`}
+                              onClick={() => handleCopyMessage(msg)}
+                              title="Copy message"
+                              aria-label="Copy message"
+                            >
+                              {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                              <span>{isCopied ? "Copied" : "Copy"}</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -191,9 +391,27 @@ export function ChatsView({
                   padding: 14,
                   borderTop: "1px solid var(--border-subtle)",
                   display: "flex",
-                  gap: 10
+                  gap: 10,
+                  alignItems: "center"
                 }}
               >
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={handlePickPhoto}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={sending}
+                  onClick={() => photoInputRef.current?.click()}
+                  title="Send photo"
+                  aria-label="Send photo"
+                >
+                  <ImageIcon size={17} />
+                </button>
                 <input
                   className="input"
                   placeholder="Write a message..."
@@ -215,6 +433,28 @@ export function ChatsView({
         </section>
       </div>
 
+      {previewPhotoUrl && (
+        <div
+          className="photo-lightbox-backdrop"
+          onClick={() => setPreviewPhotoUrl(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Shared photo preview"
+        >
+          <div className="photo-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="btn btn-secondary photo-lightbox-close"
+              onClick={() => setPreviewPhotoUrl(null)}
+              aria-label="Close photo"
+            >
+              <X size={18} />
+            </button>
+            <img src={previewPhotoUrl} alt="Shared photo full view" className="photo-lightbox-img" />
+          </div>
+        </div>
+      )}
+
       {showNewModal && (
         <NewChatModal
           uid={uid}
@@ -222,7 +462,7 @@ export function ChatsView({
           creators={creators.filter((c) => c.userId !== uid)}
           onClose={() => setShowNewModal(false)}
           onCreated={(id) => {
-            setSelectedChatId(id);
+            selectChat(id);
             setShowNewModal(false);
           }}
           onNotify={onNotify}

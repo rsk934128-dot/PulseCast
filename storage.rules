@@ -15,7 +15,7 @@ service firebase.storage {
                                request.resource != null &&
                                request.resource.size > 0 &&
                                request.resource.size <= 250 * 1024 * 1024 &&
-                               request.resource.contentType.matches('video/.*');
+                               request.resource.contentType.matches('(video|audio)/.*');
 
       allow delete: if request.auth != null && (
         request.auth.uid == userId ||

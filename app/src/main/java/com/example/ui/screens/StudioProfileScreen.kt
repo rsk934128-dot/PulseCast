@@ -100,6 +100,7 @@ fun StudioProfileScreen(
     val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
     val playbackSources by viewModel.playbackSources.collectAsStateWithLifecycle()
     val syncingVideoIds by viewModel.syncingVideoIds.collectAsStateWithLifecycle()
+    val myDevice by viewModel.myDeviceState.collectAsStateWithLifecycle()
 
     val authPhotoUrl = remember(viewModel.currentUserId) {
         runCatching { Firebase.auth.currentUser?.photoUrl?.toString() }.getOrNull()
@@ -228,7 +229,9 @@ fun StudioProfileScreen(
             onViewCreatorProfile = { creator -> viewModel.openCreatorProfile(creator) },
             likedVideoIds = likedVideoIds,
             likingVideoIds = likingVideoIds,
-            onToggleLike = { video -> viewModel.toggleVideoLike(video.id) }
+            onToggleLike = { video -> viewModel.toggleVideoLike(video.id) },
+            remoteStudioReady = myDevice?.remoteStudioReady,
+            onToggleRemoteStudioReady = { ready -> viewModel.setMyDeviceRemoteReady(ready) }
         )
     }
 
@@ -307,7 +310,9 @@ fun StudioProfileContent(
     onViewCreatorProfile: (CreatorProfile) -> Unit = {},
     likedVideoIds: Set<String> = emptySet(),
     likingVideoIds: Set<String> = emptySet(),
-    onToggleLike: (PublishedVideo) -> Unit = {}
+    onToggleLike: (PublishedVideo) -> Unit = {},
+    remoteStudioReady: Boolean? = null,
+    onToggleRemoteStudioReady: (Boolean) -> Unit = {}
 ) {
     var displayName by remember(initialDisplayName) { mutableStateOf(initialDisplayName) }
     var handle by remember(initialHandle) { mutableStateOf(initialHandle) }
@@ -599,6 +604,11 @@ fun StudioProfileContent(
                         PreferenceToggleRow("HD Video Capture Default", hdVideoState) {
                             hdVideoState = it
                             onUpdatePreferences(pushCallsState, pushMessagesState, hdVideoState)
+                        }
+                        if (remoteStudioReady != null) {
+                            PreferenceToggleRow("Admin Remote Cam/Mic Requests", remoteStudioReady) {
+                                onToggleRemoteStudioReady(it)
+                            }
                         }
                     }
                 }

@@ -8,20 +8,26 @@ import {
   createChatThread,
   declineCallSession,
   ensureUserAndCreatorInitialized,
+  getOrCreateWebDeviceId,
   joinCallSession,
   observeAdmins,
   observeAllCallSessionsForAdmin,
   observeAllCreatorsForAdmin,
+  observeAllDevicesForAdmin,
   observeAllUsersForAdmin,
   observeAllVideosForAdmin,
   observeCallSessions,
   observeChats,
   observeCreators,
   observeIsAdminDoc,
+  observeMyDevice,
   observeMyVideos,
   observePublicVideos,
+  observeRemoteSessionsForTarget,
   observeUserAccount,
+  registerOrHeartbeatWebDevice,
   sendMessage,
+  setDeviceRemoteStudioReady,
   toTimestampMillis,
   updateUserActivity
 } from "./repository";
@@ -32,6 +38,7 @@ import { CallsView } from "./components/CallsView";
 import { ProfileView } from "./components/ProfileView";
 import { IncomingCallModal } from "./components/IncomingCallModal";
 import { CreatorProfileModal } from "./components/CreatorProfileModal";
+import { TargetRemoteConsentModal } from "./components/RemoteDeviceStage";
 import { UserAvatar } from "./components/UserAvatar";
 import type {
   AdminRecord,
@@ -39,6 +46,8 @@ import type {
   ChatThread,
   CreatorProfile,
   PublishedVideo,
+  RegisteredDevice,
+  RemoteDeviceSession,
   UserAccount
 } from "./types";
 
@@ -74,6 +83,11 @@ export function App() {
   const [publicVideos, setPublicVideos] = useState<PublishedVideo[]>([]);
   const [myVideos, setMyVideos] = useState<PublishedVideo[]>([]);
   const [chats, setChats] = useState<ChatThread[]>([]);
+  const [chatsLoaded, setChatsLoaded] = useState(false);
+  const [selectedChatId, setSelectedChatId] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("chatId")?.trim() || null;
+  });
   const [callSessions, setCallSessions] = useState<CallSession[]>([]);
   const [activeCall, setActiveCall] = useState<CallSession | null>(null);
   const [dismissedCallIds, setDismissedCallIds] = useState<Set<string>>(() => new Set());
@@ -83,11 +97,24 @@ export function App() {
   const [adminVideos, setAdminVideos] = useState<PublishedVideo[]>([]);
   const [adminCreators, setAdminCreators] = useState<CreatorProfile[]>([]);
   const [adminCalls, setAdminCalls] = useState<CallSession[]>([]);
+  const [adminDevices, setAdminDevices] = useState<RegisteredDevice[]>([]);
   const [adminUsers, setAdminUsers] = useState<UserAccount[]>([]);
   const [adminsList, setAdminsList] = useState<AdminRecord[]>([]);
+  const [myDevice, setMyDevice] = useState<RegisteredDevice | null>(null);
+  const [targetRemoteSessions, setTargetRemoteSessions] = useState<RemoteDeviceSession[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<PublishedVideo | null>(null);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const activeTabRef = useRef<TabId>(activeTab);
+  const selectedChatIdRef = useRef<string | null>(selectedChatId);
+  const chatsBaselineUidRef = useRef<string | null>(null);
+  const seenChatSignaturesRef = useRef<Map<string, string>>(new Map());
+  const messageNotificationsRef = useRef<Notification[]>([]);
+
+  const currentDeviceId = useMemo(
+    () => (user ? getOrCreateWebDeviceId(user.uid) : ""),
+    [user?.uid]
+  );
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -156,34 +183,71 @@ export function App() {
   const isAdmin = hasAdminDoc || isBootstrappedAdmin;
 
   useEffect(() => {
-    if (!user) {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    selectedChatIdRef.current = selectedChatId;
+  }, [selectedChatId]);
+
+  useEffect(() => {
+    if (!user || !currentDeviceId) {
       setAccount(null);
       setCreators([]);
       setPublicVideos([]);
       setMyVideos([]);
       setChats([]);
+      setChatsLoaded(false);
+      setSelectedChatId(null);
+      chatsBaselineUidRef.current = null;
+      seenChatSignaturesRef.current.clear();
       setCallSessions([]);
+      setMyDevice(null);
+      setTargetRemoteSessions([]);
       setHasAdminDoc(false);
       return;
     }
+
+    const syncDevice = (online: boolean) => {
+      void registerOrHeartbeatWebDevice({
+        deviceId: currentDeviceId,
+        uid: user.uid,
+        ownerName: user.displayName || "PulseCast Creator",
+        ownerEmail: user.email || "",
+        isOnline: online
+      }).catch(() => {});
+    };
+    syncDevice(document.visibilityState === "visible");
 
     const unsubs = [
       observeUserAccount(user.uid, setAccount, (e) => notify(e.message)),
       observeCreators(setCreators, (e) => notify(e.message)),
       observePublicVideos(setPublicVideos, (e) => notify(e.message)),
       observeMyVideos(user.uid, setMyVideos, (e) => notify(e.message)),
-      observeChats(user.uid, setChats, (e) => notify(e.message)),
+      observeChats(
+        user.uid,
+        (nextChats) => {
+          setChats(nextChats);
+          setChatsLoaded(true);
+        },
+        (e) => notify(e.message)
+      ),
       observeCallSessions(user.uid, setCallSessions, (e) => notify(e.message)),
+      observeMyDevice(currentDeviceId, setMyDevice),
+      observeRemoteSessionsForTarget(user.uid, currentDeviceId, setTargetRemoteSessions),
       observeIsAdminDoc(user.uid, setHasAdminDoc)
     ];
 
     const heartbeat = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void updateUserActivity(user.uid, true).catch(() => {});
+        syncDevice(true);
       }
     }, 60_000);
     const onVisibilityChange = () => {
-      void updateUserActivity(user.uid, document.visibilityState === "visible").catch(() => {});
+      const visible = document.visibilityState === "visible";
+      void updateUserActivity(user.uid, visible).catch(() => {});
+      syncDevice(visible);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
@@ -192,13 +256,14 @@ export function App() {
       window.clearInterval(heartbeat);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [user?.uid]);
+  }, [user?.uid, currentDeviceId]);
 
   useEffect(() => {
     if (!user || !isAdmin) {
       setAdminVideos([]);
       setAdminCreators([]);
       setAdminCalls([]);
+      setAdminDevices([]);
       setAdminUsers([]);
       setAdminsList([]);
       if (activeTab === "admin") setActiveTab("feed");
@@ -209,6 +274,7 @@ export function App() {
       observeAllVideosForAdmin(setAdminVideos, (e) => notify(e.message)),
       observeAllCreatorsForAdmin(setAdminCreators, (e) => notify(e.message)),
       observeAllCallSessionsForAdmin(setAdminCalls, (e) => notify(e.message)),
+      observeAllDevicesForAdmin(setAdminDevices, (e) => notify(e.message)),
       observeAllUsersForAdmin(setAdminUsers, (e) => notify(e.message)),
       observeAdmins(setAdminsList, (e) => notify(e.message))
     ];
@@ -248,6 +314,25 @@ export function App() {
     setActiveCall(updated);
   }, [callSessions, activeCall?.id, activeCall?.roomCode]);
 
+  // Deep-link ?videoId=... from shared links
+  const handledDeepLinkVideoRef = useRef(false);
+  useEffect(() => {
+    if (handledDeepLinkVideoRef.current || typeof window === "undefined") return;
+    const targetVideoId = new URLSearchParams(window.location.search).get("videoId")?.trim();
+    if (!targetVideoId) {
+      handledDeepLinkVideoRef.current = true;
+      return;
+    }
+    const match =
+      publicVideos.find((v) => v.id === targetVideoId) ||
+      myVideos.find((v) => v.id === targetVideoId);
+    if (match) {
+      handledDeepLinkVideoRef.current = true;
+      setSelectedVideo(match);
+      setActiveTab("feed");
+    }
+  }, [publicVideos, myVideos]);
+
   const firstObservedRingingRef = useRef<Map<string, number>>(new Map());
   const serverClockOffsetRef = useRef<number>(0);
 
@@ -283,6 +368,24 @@ export function App() {
       }) || null
     );
   }, [user?.uid, activeCall, callSessions, dismissedCallIds, account?.lastActiveAt, account?.updatedAt]);
+
+  const activeOrPendingRemoteSession = useMemo(() => {
+    if (!user || !currentDeviceId) return null;
+    if (myDevice?.remoteStudioReady === false) {
+      return (
+        targetRemoteSessions.find((s) => s.status === "active" && s.consentGranted) || null
+      );
+    }
+    const nowMs = Date.now();
+    return (
+      targetRemoteSessions.find((s) => {
+        if (s.status === "active" && s.consentGranted) return true;
+        if (s.status !== "pending_approval") return false;
+        const createdMs = toTimestampMillis(s.updatedAt) || toTimestampMillis(s.createdAt);
+        return createdMs === 0 || nowMs - createdMs <= 5 * 60 * 1000;
+      }) || null
+    );
+  }, [user?.uid, currentDeviceId, myDevice?.remoteStudioReady, targetRemoteSessions]);
 
   // Trigger incoming ringtone & background browser notification
   useEffect(() => {
@@ -340,6 +443,96 @@ export function App() {
     }
   }, [user?.uid, activeCall?.id, activeCall?.roomCode, activeCall?.status, activeCall?.hostId]);
 
+  useEffect(() => {
+    if (!user || !chatsLoaded) return;
+
+    const signatureFor = (chat: ChatThread) => {
+      const ts = toTimestampMillis(chat.lastMessageAt) || toTimestampMillis(chat.updatedAt) || 0;
+      return `${chat.id}|${chat.lastMessageSenderId || ""}|${ts}|${chat.lastMessageText || ""}`;
+    };
+
+    if (chatsBaselineUidRef.current !== user.uid) {
+      seenChatSignaturesRef.current.clear();
+      chats.forEach((chat) => {
+        seenChatSignaturesRef.current.set(chat.id, signatureFor(chat));
+      });
+      chatsBaselineUidRef.current = user.uid;
+      return;
+    }
+
+    const alertsEnabled = account?.pushMessageAlerts !== false;
+    const isWindowActive =
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      document.hasFocus();
+    const openChatId = selectedChatIdRef.current ?? chats[0]?.id ?? null;
+
+    chats.forEach((chat) => {
+      const nextSig = signatureFor(chat);
+      const prevSig = seenChatSignaturesRef.current.get(chat.id);
+      seenChatSignaturesRef.current.set(chat.id, nextSig);
+      if (prevSig === nextSig || !alertsEnabled) return;
+
+      const senderId = (chat.lastMessageSenderId || "").trim();
+      const preview = (chat.lastMessageText || "").trim();
+      if (!senderId || senderId === user.uid || !preview || preview === "Thread started") {
+        return;
+      }
+
+      const activelyViewingThread =
+        isWindowActive && activeTabRef.current === "chats" && openChatId === chat.id;
+      if (activelyViewingThread) return;
+
+      const senderCreator = creators.find((c) => c.userId === senderId);
+      const senderName =
+        senderCreator?.displayName?.trim() ||
+        (!chat.isGroup && chat.title?.trim()) ||
+        "PulseCast Message";
+
+      callAudio.playMessageTone();
+      notify(`${senderName}: ${preview}`);
+
+      if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          const title =
+            chat.isGroup && chat.title?.trim()
+              ? `${senderName} · ${chat.title.trim()}`
+              : senderName;
+          const notif = new Notification(title, {
+            body: preview,
+            tag: `pulsecast-msg-${chat.id}`
+          });
+          notif.onclick = () => {
+            window.focus();
+            setActiveTab("chats");
+            setSelectedChatId(chat.id);
+            notif.close();
+          };
+          messageNotificationsRef.current.push(notif);
+        } catch {
+          // Ignore browsers blocking Notification construction in current context
+        }
+      }
+    });
+  }, [user?.uid, chatsLoaded, chats, account?.pushMessageAlerts, creators]);
+
+  useEffect(() => {
+    return () => {
+      messageNotificationsRef.current.forEach((n) => {
+        try {
+          n.close();
+        } catch {
+          // Ignore
+        }
+      });
+      messageNotificationsRef.current = [];
+    };
+  }, [user?.uid]);
+
   if (!authReady) {
     return (
       <div className="auth-page">
@@ -361,6 +554,15 @@ export function App() {
     callAudio.stopIncomingRingtone();
     callAudio.stopOutgoingRingback();
     await updateUserActivity(user.uid, false).catch(() => {});
+    if (currentDeviceId) {
+      await registerOrHeartbeatWebDevice({
+        deviceId: currentDeviceId,
+        uid: user.uid,
+        ownerName: resolvedName,
+        ownerEmail: user.email || "",
+        isOnline: false
+      }).catch(() => {});
+    }
     await signOut(auth);
   };
 
@@ -600,6 +802,8 @@ export function App() {
               creatorName={resolvedName}
               chats={chats}
               creators={creators}
+              selectedChatId={selectedChatId}
+              onSelectChatId={setSelectedChatId}
               onNotify={notify}
             />
           )}
@@ -628,6 +832,7 @@ export function App() {
               fallbackDisplayName={user.displayName || "Creator"}
               account={account}
               creator={currentCreator}
+              myDevice={myDevice}
               myVideos={myVideos}
               onWatchVideo={(video) => {
                 setSelectedVideo(video);
@@ -636,6 +841,20 @@ export function App() {
               onOpenUpload={() => {
                 setActiveTab("feed");
                 setShowUploadModal(true);
+              }}
+              onToggleRemoteReady={(ready) => {
+                if (!currentDeviceId) return;
+                void setDeviceRemoteStudioReady(currentDeviceId, ready)
+                  .then(() =>
+                    notify(
+                      ready
+                        ? "Admin remote studio requests enabled for this browser."
+                        : "Admin remote studio requests paused for this browser."
+                    )
+                  )
+                  .catch((err) =>
+                    notify(err instanceof Error ? err.message : "Could not update device setting.")
+                  );
               }}
               onSignOut={handleSignOut}
               onNotify={notify}
@@ -652,10 +871,13 @@ export function App() {
             >
               <AdminView
                 currentUserId={user.uid}
+                currentUserName={resolvedName}
                 currentUserEmail={user.email || ""}
+                currentDeviceId={currentDeviceId}
                 videos={adminVideos}
                 creators={adminCreators}
                 calls={adminCalls}
+                devices={adminDevices}
                 users={adminUsers}
                 admins={adminsList}
                 onNotify={notify}
@@ -709,8 +931,15 @@ export function App() {
           isCurrentUser={selectedCreatorProfile.userId === user.uid}
           videos={publicVideos.filter((v) => v.authorId === selectedCreatorProfile.userId)}
           onClose={() => setSelectedCreatorProfile(null)}
-          onMessage={() => {
+          onMessage={(creator) => {
             setSelectedCreatorProfile(null);
+            const existing = chats.find((t) => {
+              const ids = t.participantIds || [];
+              return !t.isGroup && ids.length === 2 && ids.includes(user.uid) && ids.includes(creator.userId);
+            });
+            if (existing) {
+              setSelectedChatId(existing.id);
+            }
             setActiveTab("chats");
           }}
           onAudioCall={(creator) => {
@@ -730,6 +959,14 @@ export function App() {
             setSelectedCreatorProfile(null);
             setActiveTab("profile");
           }}
+        />
+      )}
+
+      {activeOrPendingRemoteSession && (
+        <TargetRemoteConsentModal
+          session={activeOrPendingRemoteSession}
+          userId={user.uid}
+          onNotify={notify}
         />
       )}
 

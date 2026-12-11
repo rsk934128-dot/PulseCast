@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   increment,
   onSnapshot,
   query,
@@ -11,10 +12,11 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type DocumentReference,
   type Unsubscribe
 } from "firebase/firestore";
-import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
-import { db, storage } from "./firebase";
+import { deleteObject, getDownloadURL, getStorage, ref, uploadBytesResumable, type FirebaseStorage } from "firebase/storage";
+import { db, firebaseApp, firebaseWebConfig, storage } from "./firebase";
 import type {
   AdminRecord,
   CallSession,
@@ -23,6 +25,9 @@ import type {
   ChatThread,
   CreatorProfile,
   PublishedVideo,
+  RegisteredDevice,
+  RemoteDeviceSession,
+  RemoteDeviceSignal,
   UserAccount,
   VideoComment
 } from "./types";
@@ -285,6 +290,456 @@ export function observeMyVideos(
   );
 }
 
+export const FIRESTORE_VIDEO_SCHEME = "firestore://videos/";
+const RAW_CHUNK_SIZE_BYTES = 450_000;
+export const MAX_FIRESTORE_VIDEO_BYTES = 24 * 1024 * 1024;
+
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  "mp4",
+  "webm",
+  "mov",
+  "3gp",
+  "mkv",
+  "mp3",
+  "m4a",
+  "aac",
+  "wav",
+  "ogg",
+  "flac"
+]);
+
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "aac", "wav", "ogg", "flac", "opus"]);
+
+export interface FirestoreMediaRef {
+  videoId: string;
+  extension: string;
+}
+
+export interface ResolvedPlayableMedia {
+  url: string;
+  mimeType: string;
+  isAudio: boolean;
+  fromFirestoreChunks: boolean;
+  revoke?: () => void;
+}
+
+export function sanitizeMediaExtension(ext?: string | null): string {
+  const clean = (ext || "").trim().toLowerCase();
+  return ALLOWED_MEDIA_EXTENSIONS.has(clean) ? clean : "mp4";
+}
+
+export function isFirestoreMediaUri(uri?: string | null): boolean {
+  return Boolean(uri && uri.trim().toLowerCase().startsWith(FIRESTORE_VIDEO_SCHEME));
+}
+
+export function parseFirestoreMediaUri(uri?: string | null): FirestoreMediaRef | null {
+  const trimmed = (uri || "").trim();
+  if (!trimmed.toLowerCase().startsWith(FIRESTORE_VIDEO_SCHEME)) return null;
+  const remainder = trimmed.slice(FIRESTORE_VIDEO_SCHEME.length);
+  const qIdx = remainder.indexOf("?");
+  const rawId = (qIdx >= 0 ? remainder.slice(0, qIdx) : remainder).trim();
+  if (!rawId) return null;
+  let ext = "mp4";
+  if (qIdx >= 0 && qIdx + 1 < remainder.length) {
+    const params = new URLSearchParams(remainder.slice(qIdx + 1));
+    const parsedExt = params.get("ext");
+    if (parsedExt) {
+      ext = sanitizeMediaExtension(parsedExt);
+    }
+  }
+  return { videoId: rawId, extension: ext };
+}
+
+export function mimeTypeForExtension(ext?: string | null): string {
+  switch ((ext || "").trim().toLowerCase()) {
+    case "webm":
+      return "video/webm";
+    case "mov":
+      return "video/quicktime";
+    case "3gp":
+      return "video/3gpp";
+    case "mkv":
+      return "video/x-matroska";
+    case "mp3":
+      return "audio/mpeg";
+    case "m4a":
+      return "audio/mp4";
+    case "aac":
+      return "audio/aac";
+    case "wav":
+      return "audio/wav";
+    case "ogg":
+      return "audio/ogg";
+    case "flac":
+      return "audio/flac";
+    case "opus":
+      return "audio/opus";
+    default:
+      return "video/mp4";
+  }
+}
+
+export function inferMediaExtensionFromMimeAndName(
+  mimeType?: string | null,
+  fileName?: string | null
+): string {
+  const baseMime = (mimeType || "").toLowerCase().split(";")[0].trim();
+  switch (baseMime) {
+    case "video/webm":
+      return "webm";
+    case "video/quicktime":
+      return "mov";
+    case "video/3gpp":
+      return "3gp";
+    case "video/x-matroska":
+      return "mkv";
+    case "audio/mpeg":
+    case "audio/mp3":
+      return "mp3";
+    case "audio/mp4":
+    case "audio/x-m4a":
+    case "audio/m4a":
+      return "m4a";
+    case "audio/aac":
+    case "audio/x-aac":
+      return "aac";
+    case "audio/wav":
+    case "audio/x-wav":
+    case "audio/wave":
+      return "wav";
+    case "audio/ogg":
+    case "application/ogg":
+      return "ogg";
+    case "audio/webm":
+      return "webm";
+    case "audio/flac":
+    case "audio/x-flac":
+      return "flac";
+    default: {
+      const fromName = (fileName || "").split(".").pop()?.trim().toLowerCase();
+      return sanitizeMediaExtension(fromName);
+    }
+  }
+}
+
+export function isAudioTrackVideo(video: Pick<PublishedVideo, "videoUri" | "category">): boolean {
+  const ref = parseFirestoreMediaUri(video.videoUri);
+  if (ref && AUDIO_EXTENSIONS.has(ref.extension)) return true;
+  const cleanUrl = (video.videoUri || "").split("?")[0].split("#")[0].toLowerCase();
+  const dotExt = cleanUrl.includes(".") ? cleanUrl.split(".").pop() || "" : "";
+  return AUDIO_EXTENSIONS.has(dotExt);
+}
+
+function sniffMediaContainer(bytes: Uint8Array): { mimeType: string; isAudio: boolean } | null {
+  if (bytes.length < 4) return null;
+  // ISO BMFF / MP4 / M4A: check bytes 4..7 == 'ftyp'
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    if (brand === "M4A " || brand === "M4B " || brand === "M4P ") {
+      return { mimeType: "audio/mp4", isAudio: true };
+    }
+    return { mimeType: "video/mp4", isAudio: false };
+  }
+  // WebM / Matroska EBML header
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return null;
+  }
+  // ID3 tag -> MP3
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return { mimeType: "audio/mpeg", isAudio: true };
+  }
+  // RIFF....WAVE -> WAV
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  ) {
+    return { mimeType: "audio/wav", isAudio: true };
+  }
+  // OggS -> OGG
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    return { mimeType: "audio/ogg", isAudio: true };
+  }
+  // fLaC -> FLAC
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+    return { mimeType: "audio/flac", isAudio: true };
+  }
+  // Raw AAC ADTS frame sync (0xFFFx with layer bits == 0)
+  if (bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) {
+    return { mimeType: "audio/aac", isAudio: true };
+  }
+  // Raw MP3 frame sync (0xFF followed by E0..FF, layer != 0)
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x06) !== 0) {
+    return { mimeType: "audio/mpeg", isAudio: true };
+  }
+  return null;
+}
+
+function decodeBase64ToUint8Array(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, "");
+  const binary = window.atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeUint8ArrayToBase64(bytes: Uint8Array): string {
+  const sliceSize = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += sliceSize) {
+    const chunk = bytes.subarray(offset, offset + sliceSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return window.btoa(binary);
+}
+
+export async function resolvePlayableMediaSource(
+  video: PublishedVideo
+): Promise<ResolvedPlayableMedia> {
+  const rawUri = (video.videoUri || "").trim();
+  if (!rawUri) {
+    throw new Error(
+      "This clip was saved locally on the creator's device only and has not synced to the cloud yet."
+    );
+  }
+
+  const ref = parseFirestoreMediaUri(rawUri);
+  if (ref) {
+    const firestore = requireDb();
+    const targetVideoId = ref.videoId || video.id;
+    const chunksQuery = query(
+      collection(firestore, "videos", targetVideoId, "media_chunks"),
+      where("videoId", "==", targetVideoId)
+    );
+    const snap = await getDocs(chunksQuery);
+    if (snap.empty) {
+      throw new Error("Cloud media data was not found for this track.");
+    }
+
+    const parsedChunks = snap.docs
+      .map((d) => d.data() as {
+        index?: number;
+        totalChunks?: number;
+        mimeType?: string;
+        dataBase64?: string;
+      })
+      .filter((c) => typeof c.index === "number" && typeof c.dataBase64 === "string" && c.dataBase64.length > 0)
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+
+    if (parsedChunks.length === 0) {
+      throw new Error("Cloud media chunks are empty or unreadable.");
+    }
+
+    const expectedTotal =
+      typeof parsedChunks[0].totalChunks === "number" && parsedChunks[0].totalChunks > 0
+        ? parsedChunks[0].totalChunks
+        : parsedChunks.length;
+
+    if (parsedChunks.length !== expectedTotal) {
+      throw new Error(
+        `Media stream is incomplete (${parsedChunks.length}/${expectedTotal} chunks uploaded).`
+      );
+    }
+
+    const parts: BlobPart[] = [];
+    let firstBytes: Uint8Array | null = null;
+    for (let i = 0; i < parsedChunks.length; i++) {
+      if (parsedChunks[i].index !== i) {
+        throw new Error(`Media stream chunk #${i} is missing.`);
+      }
+      const bytes = decodeBase64ToUint8Array(parsedChunks[i].dataBase64!);
+      if (i === 0) firstBytes = bytes;
+      parts.push(bytes.buffer as ArrayBuffer);
+    }
+
+    const storedMime = (parsedChunks[0].mimeType || "").trim().toLowerCase();
+    const extMime = mimeTypeForExtension(ref.extension);
+    const sniffed = firstBytes ? sniffMediaContainer(firstBytes) : null;
+
+    let resolvedMime = extMime;
+    if (sniffed && sniffed.isAudio) {
+      resolvedMime = sniffed.mimeType;
+    } else if (storedMime.startsWith("audio/")) {
+      resolvedMime = storedMime;
+    } else if (AUDIO_EXTENSIONS.has(ref.extension)) {
+      resolvedMime = extMime;
+    } else if (storedMime.startsWith("video/")) {
+      resolvedMime = storedMime;
+    }
+
+    const isAudio =
+      resolvedMime.startsWith("audio/") ||
+      Boolean(sniffed?.isAudio) ||
+      AUDIO_EXTENSIONS.has(ref.extension);
+
+    const blob = new Blob(parts, { type: resolvedMime });
+    const objectUrl = URL.createObjectURL(blob);
+    return {
+      url: objectUrl,
+      mimeType: resolvedMime,
+      isAudio,
+      fromFirestoreChunks: true,
+      revoke: () => URL.revokeObjectURL(objectUrl)
+    };
+  }
+
+  const cleanUrl = rawUri.split("?")[0].split("#")[0].toLowerCase();
+  const ext = cleanUrl.includes(".") ? cleanUrl.split(".").pop() || "" : "";
+  const isAudio = AUDIO_EXTENSIONS.has(ext);
+  return {
+    url: rawUri,
+    mimeType: mimeTypeForExtension(ext),
+    isAudio,
+    fromFirestoreChunks: false
+  };
+}
+
+const storageBucketAvailabilityCache = new Map<string, boolean>();
+
+function resolveAlternateBucketName(primaryBucket: string, projectId: string): string | null {
+  const cleanBucket = primaryBucket.trim();
+  const cleanProject = projectId.trim();
+  if (!cleanProject) return null;
+  if (cleanBucket.endsWith(".firebasestorage.app")) {
+    return `${cleanProject}.appspot.com`;
+  }
+  if (cleanBucket.endsWith(".appspot.com")) {
+    return `${cleanProject}.firebasestorage.app`;
+  }
+  return null;
+}
+
+async function isWebStorageBucketAvailable(bucketName: string): Promise<boolean> {
+  const clean = bucketName.trim();
+  if (!clean) return false;
+  const cached = storageBucketAvailabilityCache.get(clean);
+  if (cached !== undefined) return cached;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(clean)}/o?maxResults=1`,
+      { method: "GET", signal: controller.signal }
+    );
+    const available = res.status !== 404;
+    storageBucketAvailabilityCache.set(clean, available);
+    return available;
+  } catch {
+    storageBucketAvailabilityCache.set(clean, false);
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function shouldFallbackToFirestoreChunks(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = String((err as { code?: unknown }).code || "").toLowerCase();
+  const msg = String((err as { message?: unknown }).message || "").toLowerCase();
+  return (
+    code.includes("bucket-not-found") ||
+    code.includes("project-not-found") ||
+    code.includes("unknown") ||
+    code.includes("retry-limit-exceeded") ||
+    code.includes("unauthorized") ||
+    code.includes("unauthenticated") ||
+    code.includes("canceled") ||
+    msg.includes("404") ||
+    msg.includes("403") ||
+    msg.includes("cors") ||
+    msg.includes("network") ||
+    msg.includes("not found") ||
+    msg.includes("bucket") ||
+    msg.includes("not configured")
+  );
+}
+
+async function uploadToStorageBucket(
+  targetStorage: FirebaseStorage,
+  objectPath: string,
+  file: File,
+  safeMime: string,
+  uid: string,
+  videoId: string,
+  onProgress?: (stage: "uploading" | "saving", progress: number) => void
+): Promise<string> {
+  const storageRef = ref(targetStorage, objectPath);
+  return new Promise<string>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType: safeMime,
+      customMetadata: {
+        authorId: uid,
+        videoId
+      }
+    });
+    const stallTimer = window.setTimeout(() => {
+      task.cancel();
+      reject(new Error("storage/retry-limit-exceeded: Storage upload timed out or blocked by CORS."));
+    }, 15_000);
+    let lastBytes = -1;
+    task.on(
+      "state_changed",
+      (snapshot) => {
+        if (snapshot.bytesTransferred > lastBytes) {
+          lastBytes = snapshot.bytesTransferred;
+        }
+        if (snapshot.bytesTransferred > 0) {
+          window.clearTimeout(stallTimer);
+        }
+        if (snapshot.totalBytes > 0) {
+          onProgress?.("uploading", snapshot.bytesTransferred / snapshot.totalBytes);
+        }
+      },
+      (err) => {
+        window.clearTimeout(stallTimer);
+        reject(err);
+      },
+      async () => {
+        window.clearTimeout(stallTimer);
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          onProgress?.("uploading", 1);
+          resolve(url);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+async function deleteMediaChunksBestEffort(
+  docRef: DocumentReference,
+  videoId: string
+): Promise<void> {
+  const firestore = requireDb();
+  const q = query(collection(docRef, "media_chunks"), where("videoId", "==", videoId));
+  const snap = await getDocs(q).catch(() => null);
+  if (!snap || snap.empty) return;
+  for (let i = 0; i < snap.docs.length; i += 200) {
+    const batch = writeBatch(firestore);
+    for (const chunkDoc of snap.docs.slice(i, i + 200)) {
+      batch.delete(chunkDoc.ref);
+    }
+    await batch.commit().catch(() => {});
+  }
+}
+
 export async function uploadAndPublishVideo(params: {
   uid: string;
   authorName: string;
@@ -302,48 +757,98 @@ export async function uploadAndPublishVideo(params: {
   const firestore = requireDb();
   const docRef = doc(collection(firestore, "videos"));
   let uploadedStorageRefPath: string | null = null;
+  let uploadedStorageBucketInstance: FirebaseStorage | null = null;
   let resolvedVideoUri: string | undefined = params.externalVideoUrl?.trim() || undefined;
+  let fallbackMediaFile: { file: File; mimeType: string; ext: string } | null = null;
 
   if (params.videoFile) {
-    if (!storage) throw new Error("Firebase Storage is not configured.");
-    const safeMime = params.videoFile.type.startsWith("video/") ? params.videoFile.type : "video/mp4";
-    const ext = safeMime.includes("webm") ? "webm" : safeMime.includes("quicktime") ? "mov" : "mp4";
-    const objectPath = `videos/${params.uid}/${docRef.id}.${ext}`;
-    const storageRef = ref(storage, objectPath);
-    uploadedStorageRefPath = objectPath;
+    if (params.videoFile.size <= 0) {
+      throw new Error("Selected media file is empty.");
+    }
+    const rawType = (params.videoFile.type || "").toLowerCase().split(";")[0].trim();
+    const ext = inferMediaExtensionFromMimeAndName(rawType, params.videoFile.name);
+    const safeMime =
+      rawType.startsWith("video/") || rawType.startsWith("audio/")
+        ? rawType
+        : mimeTypeForExtension(ext);
 
-    params.onProgress?.("uploading", 0);
-    resolvedVideoUri = await new Promise<string>((resolve, reject) => {
-      const task = uploadBytesResumable(storageRef, params.videoFile!, {
-        contentType: safeMime,
-        customMetadata: {
-          authorId: params.uid,
-          videoId: docRef.id
-        }
-      });
-      task.on(
-        "state_changed",
-        (snapshot) => {
-          if (snapshot.totalBytes > 0) {
-            params.onProgress?.("uploading", snapshot.bytesTransferred / snapshot.totalBytes);
+    let storageSucceeded = false;
+    const objectPath = `videos/${params.uid}/${docRef.id}.${ext}`;
+    const primaryBucket = firebaseWebConfig.storageBucket?.trim() || "";
+    const altBucket = resolveAlternateBucketName(primaryBucket, firebaseWebConfig.projectId);
+
+    params.onProgress?.("uploading", 0.01);
+
+    if (storage && primaryBucket) {
+      const primaryReady = await isWebStorageBucketAvailable(primaryBucket);
+      if (primaryReady) {
+        try {
+          resolvedVideoUri = await uploadToStorageBucket(
+            storage,
+            objectPath,
+            params.videoFile,
+            safeMime,
+            params.uid,
+            docRef.id,
+            params.onProgress
+          );
+          uploadedStorageRefPath = objectPath;
+          uploadedStorageBucketInstance = storage;
+          storageSucceeded = true;
+        } catch (storageErr) {
+          if (!shouldFallbackToFirestoreChunks(storageErr)) {
+            throw storageErr;
           }
-        },
-        (err) => reject(err),
-        async () => {
-          try {
-            const url = await getDownloadURL(task.snapshot.ref);
-            params.onProgress?.("uploading", 1);
-            resolve(url);
-          } catch (err) {
-            reject(err);
-          }
+          storageBucketAvailabilityCache.set(primaryBucket, false);
         }
-      );
-    });
+      }
+    }
+
+    if (!storageSucceeded && firebaseApp && altBucket) {
+      const altReady = await isWebStorageBucketAvailable(altBucket);
+      if (altReady) {
+        try {
+          const altStorage = getStorage(firebaseApp, `gs://${altBucket}`);
+          altStorage.maxUploadRetryTime = 10_000;
+          altStorage.maxOperationRetryTime = 10_000;
+          resolvedVideoUri = await uploadToStorageBucket(
+            altStorage,
+            objectPath,
+            params.videoFile,
+            safeMime,
+            params.uid,
+            docRef.id,
+            params.onProgress
+          );
+          uploadedStorageRefPath = objectPath;
+          uploadedStorageBucketInstance = altStorage;
+          storageSucceeded = true;
+        } catch (altErr) {
+          if (!shouldFallbackToFirestoreChunks(altErr)) {
+            throw altErr;
+          }
+          storageBucketAvailabilityCache.set(altBucket, false);
+        }
+      }
+    }
+
+    if (!storageSucceeded) {
+      if (params.videoFile.size > MAX_FIRESTORE_VIDEO_BYTES) {
+        const sizeMb = (params.videoFile.size / (1024 * 1024)).toFixed(1);
+        throw new Error(
+          `File (${sizeMb} MB) exceeds the 24 MB built-in cloud sync limit while Firebase Storage is unavailable from this browser. Pick a file <= 24 MB or paste an https:// video URL.`
+        );
+      }
+      fallbackMediaFile = { file: params.videoFile, mimeType: safeMime, ext };
+      resolvedVideoUri = `${FIRESTORE_VIDEO_SCHEME}${docRef.id}?ext=${ext}`;
+    }
   }
 
-  params.onProgress?.("saving", 1);
-  const payload: Record<string, unknown> = {
+  const safeDurationSec = Number.isFinite(params.durationSec)
+    ? Math.max(0, Math.min(36000, Math.round(params.durationSec)))
+    : 15;
+
+  const basePayload: Record<string, unknown> = {
     authorId: params.uid,
     authorName: params.authorName.trim().slice(0, 60) || "Creator",
     title: params.title.trim().slice(0, 120),
@@ -351,24 +856,81 @@ export async function uploadAndPublishVideo(params: {
     visibility: params.visibility,
     likesCount: 0,
     commentsCount: 0,
-    durationSec: Math.max(0, Math.min(36000, Math.round(params.durationSec))),
+    durationSec: safeDurationSec,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   };
 
-  if (params.description?.trim()) payload.description = params.description.trim().slice(0, 1000);
-  if (resolvedVideoUri) payload.videoUri = resolvedVideoUri.slice(0, 2000);
-  if (params.coverKey?.trim()) payload.coverKey = params.coverKey.trim().slice(0, 64);
+  if (params.description?.trim()) basePayload.description = params.description.trim().slice(0, 1000);
+  if (params.coverKey?.trim()) basePayload.coverKey = params.coverKey.trim().slice(0, 64);
   if (params.thumbnailBase64 && params.thumbnailBase64.length <= 250000) {
-    payload.thumbnailBase64 = params.thumbnailBase64;
+    basePayload.thumbnailBase64 = params.thumbnailBase64;
   }
 
+  if (fallbackMediaFile && resolvedVideoUri) {
+    let createdParentDoc = false;
+    try {
+      params.onProgress?.("uploading", 0.03);
+      await setDoc(docRef, {
+        ...basePayload,
+        visibility: "private"
+      });
+      createdParentDoc = true;
+
+      const buffer = new Uint8Array(await fallbackMediaFile.file.arrayBuffer());
+      const totalChunks = Math.ceil(buffer.length / RAW_CHUNK_SIZE_BYTES);
+      const chunksCol = collection(docRef, "media_chunks");
+
+      let batch = writeBatch(firestore);
+      let pendingInBatch = 0;
+
+      for (let index = 0; index < totalChunks; index++) {
+        const start = index * RAW_CHUNK_SIZE_BYTES;
+        const end = Math.min(start + RAW_CHUNK_SIZE_BYTES, buffer.length);
+        const base64 = encodeUint8ArrayToBase64(buffer.subarray(start, end));
+        batch.set(doc(chunksCol, `chunk_${index}`), {
+          videoId: docRef.id,
+          authorId: params.uid,
+          index,
+          totalChunks,
+          mimeType: fallbackMediaFile.mimeType.slice(0, 64),
+          dataBase64: base64,
+          createdAt: serverTimestamp()
+        });
+        pendingInBatch++;
+        if (pendingInBatch >= 2 || index === totalChunks - 1) {
+          await batch.commit();
+          params.onProgress?.("uploading", 0.05 + 0.9 * ((index + 1) / totalChunks));
+          batch = writeBatch(firestore);
+          pendingInBatch = 0;
+        }
+      }
+
+      params.onProgress?.("saving", 1);
+      await updateDoc(docRef, {
+        videoUri: resolvedVideoUri.slice(0, 2000),
+        visibility: params.visibility,
+        updatedAt: serverTimestamp()
+      });
+      return docRef.id;
+    } catch (err) {
+      if (createdParentDoc) {
+        await deleteMediaChunksBestEffort(docRef, docRef.id);
+        await deleteDoc(docRef).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  params.onProgress?.("saving", 1);
+  if (resolvedVideoUri) basePayload.videoUri = resolvedVideoUri.slice(0, 2000);
+
   try {
-    await setDoc(docRef, payload);
+    await setDoc(docRef, basePayload);
     return docRef.id;
   } catch (err) {
-    if (uploadedStorageRefPath && storage) {
-      await deleteObject(ref(storage, uploadedStorageRefPath)).catch(() => {});
+    if (uploadedStorageRefPath && uploadedStorageBucketInstance) {
+      await deleteObject(ref(uploadedStorageBucketInstance, uploadedStorageRefPath)).catch(() => {});
     }
     throw err;
   }
@@ -376,7 +938,9 @@ export async function uploadAndPublishVideo(params: {
 
 export async function deleteVideo(videoId: string, videoUri?: string | null): Promise<void> {
   const firestore = requireDb();
-  await deleteDoc(doc(firestore, "videos", videoId));
+  const docRef = doc(firestore, "videos", videoId);
+  await deleteMediaChunksBestEffort(docRef, videoId);
+  await deleteDoc(docRef);
   if (
     storage &&
     videoUri &&
@@ -529,27 +1093,57 @@ export async function sendMessage(params: {
   uid: string;
   senderName: string;
   participantIds: string[];
-  messageType?: "text" | "call_event";
+  messageType?: "text" | "image" | "voice" | "call_event";
   text: string;
+  imageBase64?: string | null;
+  voiceDurationSec?: number | null;
 }): Promise<void> {
   const firestore = requireDb();
   const chatRef = doc(firestore, "chats", params.chatId);
   const msgRef = doc(collection(firestore, "chats", params.chatId, "messages"));
   const participants = Array.from(new Set([...params.participantIds, params.uid])).slice(0, 20);
+  const msgType = params.messageType || "text";
   const safeText = params.text.trim().slice(0, 2000);
-  const batch = writeBatch(firestore);
-  batch.set(msgRef, {
+  const safeImageBase64 =
+    typeof params.imageBase64 === "string" && params.imageBase64.trim().length > 0
+      ? params.imageBase64.trim()
+      : null;
+
+  if (safeImageBase64 && safeImageBase64.length > 250000) {
+    throw new Error("Photo is too large to send. Please pick a smaller image.");
+  }
+
+  const previewText =
+    msgType === "image"
+      ? safeText
+        ? `Photo: ${safeText}`.slice(0, 500)
+        : "Shared photo"
+      : msgType === "voice"
+        ? `Voice note (${params.voiceDurationSec ?? 0}s)`.slice(0, 500)
+        : (safeText || "Message").slice(0, 500);
+
+  const payload: Record<string, unknown> = {
     chatId: params.chatId,
     senderId: params.uid,
     senderName: params.senderName.trim().slice(0, 60) || "Creator",
-    messageType: params.messageType || "text",
+    messageType: msgType,
     text: safeText,
     participantIds: participants,
     isRead: false,
     createdAt: serverTimestamp()
-  });
+  };
+
+  if (safeImageBase64) {
+    payload.imageBase64 = safeImageBase64;
+  }
+  if (typeof params.voiceDurationSec === "number" && Number.isFinite(params.voiceDurationSec)) {
+    payload.voiceDurationSec = Math.max(0, Math.min(600, Math.round(params.voiceDurationSec)));
+  }
+
+  const batch = writeBatch(firestore);
+  batch.set(msgRef, payload);
   batch.update(chatRef, {
-    lastMessageText: safeText.slice(0, 500),
+    lastMessageText: previewText,
     lastMessageSenderId: params.uid,
     lastMessageAt: serverTimestamp(),
     updatedAt: serverTimestamp()
@@ -894,4 +1488,352 @@ export async function adminRevokeRole(targetUid: string): Promise<void> {
   const firestore = requireDb();
   await deleteDoc(doc(firestore, "admins", targetUid));
 }
+
+// --- Account Device Registry & Admin-Only Remote Camera/Microphone Studio ---
+
+const WEB_DEVICE_ID_STORAGE_KEY = "pulsecast_web_device_install_id";
+export const DEVICE_ONLINE_WINDOW_MS = 3 * 60 * 1000;
+
+export function resolveIsDeviceOnline(
+  device: Pick<RegisteredDevice, "isOnline" | "lastSeenAt" | "updatedAt">,
+  nowMs: number = Date.now()
+): boolean {
+  return resolveIsUserOnline(
+    device.isOnline,
+    device.lastSeenAt,
+    device.updatedAt,
+    nowMs,
+    DEVICE_ONLINE_WINDOW_MS
+  );
+}
+
+export function getOrCreateWebDeviceId(uid: string): string {
+  let installId = "";
+  try {
+    const existing = window.localStorage.getItem(WEB_DEVICE_ID_STORAGE_KEY) || "";
+    if (/^[a-zA-Z0-9_-]{6,32}$/.test(existing)) {
+      installId = existing;
+    } else {
+      const randomPart =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+          : Math.random().toString(36).slice(2, 14);
+      installId = `web_${randomPart}`;
+      window.localStorage.setItem(WEB_DEVICE_ID_STORAGE_KEY, installId);
+    }
+  } catch {
+    installId = "web_session";
+  }
+  const cleanUid = uid.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+  return `${cleanUid}_${installId}`;
+}
+
+export function getWebDeviceName(): string {
+  if (typeof navigator === "undefined") return "Web Browser";
+  const ua = navigator.userAgent || "";
+  const browser = ua.includes("Edg")
+    ? "Edge"
+    : ua.includes("Chrome")
+      ? "Chrome"
+      : ua.includes("Firefox")
+        ? "Firefox"
+        : ua.includes("Safari")
+          ? "Safari"
+          : "Browser";
+  const os = /Android/i.test(ua)
+    ? "Android"
+    : /iPhone|iPad|iPod/i.test(ua)
+      ? "iOS"
+      : /Windows/i.test(ua)
+        ? "Windows"
+        : /Mac/i.test(ua)
+          ? "Mac"
+          : /Linux/i.test(ua)
+            ? "Linux"
+            : "Web";
+  return `${browser} · ${os}`.slice(0, 80);
+}
+
+export async function registerOrHeartbeatWebDevice(params: {
+  deviceId: string;
+  uid: string;
+  ownerName: string;
+  ownerEmail: string;
+  isOnline: boolean;
+  remoteStudioReady?: boolean;
+}): Promise<void> {
+  const firestore = requireDb();
+  const docRef = doc(firestore, "devices", params.deviceId);
+  const cleanOwnerName = params.ownerName.trim().slice(0, 60) || "Creator";
+  const cleanOwnerEmail = params.ownerEmail.trim().slice(0, 254);
+  const cleanDeviceName = getWebDeviceName();
+  const snap = await getDoc(docRef);
+  if (snap.exists()) {
+    const payload: Record<string, unknown> = {
+      ownerName: cleanOwnerName,
+      ownerEmail: cleanOwnerEmail,
+      deviceName: cleanDeviceName,
+      isOnline: params.isOnline,
+      lastSeenAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    };
+    if (typeof params.remoteStudioReady === "boolean") {
+      payload.remoteStudioReady = params.remoteStudioReady;
+    }
+    await updateDoc(docRef, payload);
+  } else {
+    await setDoc(docRef, {
+      deviceId: params.deviceId,
+      userId: params.uid,
+      ownerName: cleanOwnerName,
+      ownerEmail: cleanOwnerEmail,
+      deviceName: cleanDeviceName,
+      platform: "web",
+      isOnline: params.isOnline,
+      remoteStudioReady: params.remoteStudioReady ?? true,
+      lastSeenAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  }
+}
+
+export async function setDeviceRemoteStudioReady(
+  deviceId: string,
+  ready: boolean
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, "devices", deviceId), {
+    remoteStudioReady: ready,
+    lastSeenAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+}
+
+export function observeMyDevice(
+  deviceId: string,
+  onData: (device: RegisteredDevice | null) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(doc(firestore, "devices", deviceId), (snap) => {
+    onData(snap.exists() ? ({ id: snap.id, ...snap.data() } as RegisteredDevice) : null);
+  });
+}
+
+export function observeAllDevicesForAdmin(
+  onData: (devices: RegisteredDevice[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(
+    collection(firestore, "devices"),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }) as RegisteredDevice)
+        .sort((a, b) => {
+          const onlineDiff =
+            Number(resolveIsDeviceOnline(b)) - Number(resolveIsDeviceOnline(a));
+          if (onlineDiff !== 0) return onlineDiff;
+          return toTimestampMillis(b.lastSeenAt) - toTimestampMillis(a.lastSeenAt);
+        });
+      onData(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function observeRemoteSessionsForTarget(
+  uid: string,
+  deviceId: string,
+  onData: (sessions: RemoteDeviceSession[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  const q = query(
+    collection(firestore, "remote_device_sessions"),
+    where("targetUserId", "==", uid)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }) as RemoteDeviceSession)
+        .filter((s) => s.targetDeviceId === deviceId || !s.targetDeviceId)
+        .sort((a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt));
+      onData(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function observeRemoteSessionsForAdmin(
+  onData: (sessions: RemoteDeviceSession[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(
+    collection(firestore, "remote_device_sessions"),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }) as RemoteDeviceSession)
+        .sort((a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt));
+      onData(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function observeRemoteSession(
+  sessionId: string,
+  onData: (session: RemoteDeviceSession | null) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(doc(firestore, "remote_device_sessions", sessionId), (snap) => {
+    onData(snap.exists() ? ({ id: snap.id, ...snap.data() } as RemoteDeviceSession) : null);
+  });
+}
+
+export async function adminRequestRemoteDeviceSession(params: {
+  adminId: string;
+  adminName: string;
+  targetDevice: RegisteredDevice;
+}): Promise<RemoteDeviceSession> {
+  const firestore = requireDb();
+  const randomCode =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()
+      : Math.random().toString(36).substring(2, 10).toUpperCase();
+  const sessionId = `REM-${randomCode}`;
+  const cleanAdminName = params.adminName.trim().slice(0, 60) || "Administrator";
+  const cleanDeviceName = params.targetDevice.deviceName.trim().slice(0, 80) || "Device";
+
+  await setDoc(doc(firestore, "remote_device_sessions", sessionId), {
+    sessionId,
+    adminId: params.adminId,
+    adminName: cleanAdminName,
+    targetUserId: params.targetDevice.userId,
+    targetDeviceId: params.targetDevice.deviceId,
+    targetDeviceName: cleanDeviceName,
+    status: "pending_approval",
+    consentGranted: false,
+    cameraEnabled: true,
+    micEnabled: true,
+    cameraFacing: "front",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  return {
+    id: sessionId,
+    sessionId,
+    adminId: params.adminId,
+    adminName: cleanAdminName,
+    targetUserId: params.targetDevice.userId,
+    targetDeviceId: params.targetDevice.deviceId,
+    targetDeviceName: cleanDeviceName,
+    status: "pending_approval",
+    consentGranted: false,
+    cameraEnabled: true,
+    micEnabled: true,
+    cameraFacing: "front"
+  };
+}
+
+export async function respondToRemoteDeviceSession(
+  sessionId: string,
+  approve: boolean
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, "remote_device_sessions", sessionId), {
+    status: approve ? "active" : "declined",
+    consentGranted: approve,
+    updatedAt: serverTimestamp()
+  });
+}
+
+export async function targetStopRemoteDeviceSession(sessionId: string): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, "remote_device_sessions", sessionId), {
+    status: "ended",
+    consentGranted: false,
+    updatedAt: serverTimestamp()
+  });
+}
+
+export async function adminEndRemoteDeviceSession(sessionId: string): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, "remote_device_sessions", sessionId), {
+    status: "ended",
+    updatedAt: serverTimestamp()
+  });
+}
+
+export async function adminUpdateRemoteDeviceControls(
+  sessionId: string,
+  controls: {
+    cameraEnabled: boolean;
+    micEnabled: boolean;
+    cameraFacing: "front" | "back";
+  }
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, "remote_device_sessions", sessionId), {
+    status: "active",
+    cameraEnabled: controls.cameraEnabled,
+    micEnabled: controls.micEnabled,
+    cameraFacing: controls.cameraFacing === "back" ? "back" : "front",
+    updatedAt: serverTimestamp()
+  });
+}
+
+export function observeRemoteDeviceSignals(
+  sessionId: string,
+  recipientRole: "admin" | "device",
+  onData: (signals: RemoteDeviceSignal[]) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  const q = query(
+    collection(firestore, "remote_device_sessions", sessionId, "signals"),
+    where("recipientRole", "==", recipientRole)
+  );
+  return onSnapshot(q, (snap) => {
+    const list = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }) as RemoteDeviceSignal)
+      .sort((a, b) => toTimestampMillis(a.createdAt) - toTimestampMillis(b.createdAt));
+    onData(list);
+  });
+}
+
+export async function sendRemoteDeviceSignal(params: {
+  sessionId: string;
+  senderId: string;
+  senderRole: "admin" | "device";
+  recipientRole: "admin" | "device";
+  type: "offer" | "answer" | "candidate";
+  sdp?: string | null;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  candidate?: string | null;
+}): Promise<void> {
+  const firestore = requireDb();
+  const signalRef = doc(
+    collection(firestore, "remote_device_sessions", params.sessionId, "signals")
+  );
+  const payload: Record<string, unknown> = {
+    sessionId: params.sessionId,
+    senderId: params.senderId,
+    senderRole: params.senderRole,
+    recipientRole: params.recipientRole,
+    type: params.type,
+    createdAt: serverTimestamp()
+  };
+  if (params.sdp != null) payload.sdp = params.sdp.slice(0, 32768);
+  if (params.sdpMid != null) payload.sdpMid = params.sdpMid.slice(0, 64);
+  if (params.sdpMLineIndex != null) {
+    payload.sdpMLineIndex = Math.max(0, Math.min(32, Math.round(params.sdpMLineIndex)));
+  }
+  if (params.candidate != null) payload.candidate = params.candidate.slice(0, 2048);
+  await setDoc(signalRef, payload);
+}
+
 

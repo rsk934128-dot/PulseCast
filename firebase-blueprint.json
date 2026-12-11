@@ -185,6 +185,17 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "displayName", "email", "role", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "PublicAppConfig": {
+      "title": "PublicAppConfig",
+      "description": "Shared public web domain configuration used for universal share links.",
+      "type": "object",
+      "properties": {
+        "webBaseUrl": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["webBaseUrl", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -231,6 +242,10 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Role-based access control records for platform administrators"
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/PublicAppConfig" },
+      "description": "Public shareable web URL configuration"
     }
   }
 }

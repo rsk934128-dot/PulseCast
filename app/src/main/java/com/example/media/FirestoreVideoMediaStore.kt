@@ -30,8 +30,25 @@ object FirestoreVideoMediaStore {
     fun sanitizeVideoExtension(extension: String?): String {
         val clean = extension?.trim()?.lowercase().orEmpty()
         return when (clean) {
-            "mp4", "webm", "mov", "3gp", "mkv" -> clean
+            "mp4", "webm", "mov", "3gp", "mkv",
+            "mp3", "m4a", "aac", "wav", "ogg", "flac" -> clean
             else -> "mp4"
+        }
+    }
+
+    fun mimeTypeForExtension(extension: String?): String {
+        return when (extension?.trim()?.lowercase().orEmpty()) {
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "3gp" -> "video/3gpp"
+            "mkv" -> "video/x-matroska"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            else -> "video/mp4"
         }
     }
 

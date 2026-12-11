@@ -16,6 +16,9 @@ import com.example.data.ChatThread
 import com.example.data.CreatorProfile
 import com.example.data.PublishedVideo
 import com.example.data.PulseCastRepository
+import com.example.data.RegisteredDevice
+import com.example.data.RemoteDeviceSession
+import com.example.data.RemoteDeviceSignal
 import com.example.data.UserAccount
 import com.example.data.VideoComment
 import com.example.data.VideoUploadStage
@@ -102,6 +105,14 @@ class PulseCastViewModel(
     private val _syncingVideoIds = MutableStateFlow<Set<String>>(emptySet())
     val syncingVideoIds: StateFlow<Set<String>> = _syncingVideoIds.asStateFlow()
 
+    private val _currentDeviceId = MutableStateFlow<String?>(null)
+    val currentDeviceId: StateFlow<String?> = _currentDeviceId.asStateFlow()
+
+    private val _currentDeviceName = MutableStateFlow("Android Device")
+
+    private val _dismissedRemoteSessionIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _activeAdminRemoteSessionId = MutableStateFlow<String?>(null)
+
     val publicVideosState: StateFlow<UiState<List<PublishedVideo>>> =
         repository.observePublicVideos()
             .map<List<PublishedVideo>, UiState<List<PublishedVideo>>> { UiState.Success(it) }
@@ -124,7 +135,7 @@ class PulseCastViewModel(
         repository.observeChats(currentUserId)
             .map<List<ChatThread>, UiState<List<ChatThread>>> { UiState.Success(it) }
             .catch { error -> emit(UiState.Error(unwrapError(error, "Failed to load chats"))) }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, UiState.Loading)
 
     val callsState: StateFlow<UiState<List<CallSession>>> =
         repository.observeCallSessions(currentUserId)
@@ -319,6 +330,76 @@ class PulseCastViewModel(
                 .map<List<AdminRecord>, UiState<List<AdminRecord>>> { UiState.Success(it) }
                 .catch { error -> emit(UiState.Error(unwrapError(error, "Failed to load admins"))) }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+    val myDeviceState: StateFlow<RegisteredDevice?> =
+        _currentDeviceId.flatMapLatest { deviceId ->
+            if (deviceId.isNullOrBlank()) flowOf(null)
+            else repository.observeMyDevice(deviceId).catch { emit(null) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    val adminDevicesState: StateFlow<UiState<List<RegisteredDevice>>> =
+        isAdmin.flatMapLatest { admin ->
+            if (!admin) flowOf(UiState.Success(emptyList()))
+            else repository.observeAllDevicesForAdmin()
+                .map<List<RegisteredDevice>, UiState<List<RegisteredDevice>>> { UiState.Success(it) }
+                .catch { error -> emit(UiState.Error(unwrapError(error, "Failed to load registered devices"))) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+    val activeAdminRemoteSession: StateFlow<RemoteDeviceSession?> =
+        combine(isAdmin, _activeAdminRemoteSessionId) { admin, sessionId ->
+            if (admin) sessionId else null
+        }.flatMapLatest { sessionId ->
+            if (sessionId.isNullOrBlank()) flowOf(null)
+            else repository.observeRemoteSession(sessionId).catch { emit(null) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    val adminRemoteSignals: StateFlow<List<RemoteDeviceSignal>> =
+        activeAdminRemoteSession.flatMapLatest { session ->
+            if (session == null || session.status != "active" || !session.consentGranted) {
+                flowOf(emptyList())
+            } else {
+                repository.observeRemoteDeviceSignals(session.sessionId, recipientRole = "admin")
+                    .catch { emit(emptyList()) }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    val incomingOrActiveRemoteSession: StateFlow<RemoteDeviceSession?> =
+        combine(
+            _currentDeviceId.flatMapLatest { deviceId ->
+                if (deviceId.isNullOrBlank()) flowOf(emptyList())
+                else repository.observeRemoteSessionsForTarget(currentUserId, deviceId)
+                    .catch { emit(emptyList()) }
+            },
+            _dismissedRemoteSessionIds,
+            myDeviceState
+        ) { sessions, dismissedIds, myDevice ->
+            val nowMs = System.currentTimeMillis()
+            val activeSession = sessions.firstOrNull {
+                it.status == "active" && it.consentGranted && it.sessionId !in dismissedIds
+            }
+            if (activeSession != null) {
+                activeSession
+            } else if (myDevice?.remoteStudioReady == false) {
+                null
+            } else {
+                sessions.firstOrNull { session ->
+                    if (session.status != "pending_approval") return@firstOrNull false
+                    if (session.sessionId in dismissedIds) return@firstOrNull false
+                    val createdMs = session.createdAt?.toDate()?.time
+                    createdMs == null || (nowMs - createdMs) <= REMOTE_REQUEST_WINDOW_MS
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val targetRemoteSignals: StateFlow<List<RemoteDeviceSignal>> =
+        incomingOrActiveRemoteSession.flatMapLatest { session ->
+            if (session == null || session.status != "active" || !session.consentGranted) {
+                flowOf(emptyList())
+            } else {
+                repository.observeRemoteDeviceSignals(session.sessionId, recipientRole = "device")
+                    .catch { emit(emptyList()) }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     @Volatile
     private var lastActivitySyncMs: Long = 0L
@@ -721,6 +802,12 @@ class PulseCastViewModel(
         }
     }
 
+    fun showSnackbar(message: String) {
+        if (message.isNotBlank()) {
+            _snackbarEvents.tryEmit(message)
+        }
+    }
+
     fun startCall(
         callType: String,
         linkedChat: ChatThread? = null,
@@ -1010,6 +1097,184 @@ class PulseCastViewModel(
         }
     }
 
+    // --- Device Registry & Admin-Only Remote Camera/Microphone Controls ---
+
+    fun registerDeviceContext(context: Context) {
+        val deviceId = repository.resolveOrCreateAndroidDeviceId(context, currentUserId)
+        val deviceName = repository.resolveAndroidDeviceName()
+        _currentDeviceId.value = deviceId
+        _currentDeviceName.value = deviceName
+        viewModelScope.launch {
+            repository.registerOrHeartbeatDevice(
+                deviceId = deviceId,
+                uid = currentUserId,
+                ownerName = currentUserName,
+                ownerEmail = currentUserEmail,
+                deviceName = deviceName,
+                platform = "android",
+                isOnline = true
+            )
+        }
+    }
+
+    fun setDeviceOnline(isOnline: Boolean) {
+        val deviceId = _currentDeviceId.value ?: return
+        val deviceName = _currentDeviceName.value
+        viewModelScope.launch {
+            repository.registerOrHeartbeatDevice(
+                deviceId = deviceId,
+                uid = currentUserId,
+                ownerName = currentUserName,
+                ownerEmail = currentUserEmail,
+                deviceName = deviceName,
+                platform = "android",
+                isOnline = isOnline
+            )
+        }
+    }
+
+    fun setMyDeviceRemoteReady(ready: Boolean) {
+        val deviceId = _currentDeviceId.value ?: return
+        viewModelScope.launch {
+            repository.setDeviceRemoteStudioReady(deviceId, ready)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (ready) "Device open for approved admin studio requests"
+                        else "Remote studio requests paused on this device"
+                    )
+                }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update device setting") }
+        }
+    }
+
+    fun adminConnectToDevice(device: RegisteredDevice) {
+        if (!isAdmin.value) {
+            _snackbarEvents.tryEmit("Only admins can access remote device cameras and microphones.")
+            return
+        }
+        viewModelScope.launch {
+            repository.adminRequestRemoteDeviceSession(
+                adminId = currentUserId,
+                adminName = currentUserName,
+                targetDevice = device
+            ).onSuccess { session ->
+                _activeAdminRemoteSessionId.value = session.sessionId
+                _snackbarEvents.tryEmit("Waiting for consent on ${device.deviceName}")
+            }.onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Could not request device connection")
+            }
+        }
+    }
+
+    fun adminSwitchRemoteCamera(session: RemoteDeviceSession) {
+        if (!isAdmin.value || session.status != "active" || !session.consentGranted) return
+        val nextFacing = if (session.cameraFacing == "back") "front" else "back"
+        viewModelScope.launch {
+            repository.adminUpdateRemoteDeviceControls(
+                sessionId = session.sessionId,
+                cameraEnabled = session.cameraEnabled,
+                micEnabled = session.micEnabled,
+                cameraFacing = nextFacing
+            ).onSuccess {
+                _snackbarEvents.tryEmit("Switched remote camera to $nextFacing")
+            }.onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to switch remote camera")
+            }
+        }
+    }
+
+    fun adminToggleRemoteMic(session: RemoteDeviceSession) {
+        if (!isAdmin.value || session.status != "active" || !session.consentGranted) return
+        val nextMic = !session.micEnabled
+        viewModelScope.launch {
+            repository.adminUpdateRemoteDeviceControls(
+                sessionId = session.sessionId,
+                cameraEnabled = session.cameraEnabled,
+                micEnabled = nextMic,
+                cameraFacing = session.cameraFacing
+            ).onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update remote microphone")
+            }
+        }
+    }
+
+    fun adminToggleRemoteCamera(session: RemoteDeviceSession) {
+        if (!isAdmin.value || session.status != "active" || !session.consentGranted) return
+        val nextCamera = !session.cameraEnabled
+        viewModelScope.launch {
+            repository.adminUpdateRemoteDeviceControls(
+                sessionId = session.sessionId,
+                cameraEnabled = nextCamera,
+                micEnabled = session.micEnabled,
+                cameraFacing = session.cameraFacing
+            ).onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update remote camera")
+            }
+        }
+    }
+
+    fun adminEndRemoteSession(sessionId: String) {
+        _activeAdminRemoteSessionId.value = null
+        viewModelScope.launch {
+            repository.adminEndRemoteDeviceSession(sessionId)
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to end remote session") }
+        }
+    }
+
+    fun respondToRemoteDeviceRequest(session: RemoteDeviceSession, approve: Boolean) {
+        if (!approve) {
+            _dismissedRemoteSessionIds.value = _dismissedRemoteSessionIds.value + session.sessionId
+        }
+        viewModelScope.launch {
+            repository.respondToRemoteDeviceSession(session.sessionId, approve)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (approve) "Live remote camera & mic active"
+                        else "Remote studio request declined"
+                    )
+                }
+                .onFailure {
+                    _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to respond to request")
+                }
+        }
+    }
+
+    fun stopTargetRemoteDeviceSession(session: RemoteDeviceSession) {
+        _dismissedRemoteSessionIds.value = _dismissedRemoteSessionIds.value + session.sessionId
+        viewModelScope.launch {
+            repository.targetStopRemoteDeviceSession(session.sessionId)
+                .onSuccess { _snackbarEvents.tryEmit("Remote camera & mic stopped") }
+                .onFailure { _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to stop remote session") }
+        }
+    }
+
+    fun sendRemoteDeviceSignal(
+        sessionId: String,
+        senderRole: String,
+        recipientRole: String,
+        type: String,
+        sdp: String?,
+        sdpMid: String?,
+        sdpMLineIndex: Int?,
+        candidate: String?
+    ) {
+        viewModelScope.launch {
+            repository.sendRemoteDeviceSignal(
+                sessionId = sessionId,
+                senderId = currentUserId,
+                senderRole = senderRole,
+                recipientRole = recipientRole,
+                type = type,
+                sdp = sdp,
+                sdpMid = sdpMid,
+                sdpMLineIndex = sdpMLineIndex,
+                candidate = candidate
+            ).onFailure {
+                Log.w(TAG, "Remote signal failed ($type): ${it.message}")
+            }
+        }
+    }
+
     private fun unwrapError(error: Throwable, fallback: String): String {
         val firestoreError = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
@@ -1024,6 +1289,7 @@ class PulseCastViewModel(
         const val TAG = "PulseCastVM"
         const val STOP_TIMEOUT_MS = 5000L
         const val ACTIVITY_HEARTBEAT_THROTTLE_MS = 30_000L
+        const val REMOTE_REQUEST_WINDOW_MS = 5 * 60 * 1000L
         const val BOOTSTRAPPED_ADMIN_EMAIL = "rsk755734@gmail.com"
     }
 }

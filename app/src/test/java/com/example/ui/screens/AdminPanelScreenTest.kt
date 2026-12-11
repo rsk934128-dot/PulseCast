@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -13,10 +14,13 @@ import com.example.data.AdminRecord
 import com.example.data.CallSession
 import com.example.data.CreatorProfile
 import com.example.data.PublishedVideo
+import com.example.data.RegisteredDevice
+import com.example.data.RemoteDeviceSession
 import com.example.data.UserAccount
 import com.example.ui.UiState
 import com.example.ui.theme.PulseCastTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -175,5 +179,132 @@ class AdminPanelScreenTest {
         composeRule.onNodeWithTag("grant_admin_uid_input").performTextReplacement("uid_bob")
         composeRule.onNodeWithTag("confirm_grant_admin_button").performClick()
         assertEquals("uid_bob", grantedUid)
+    }
+
+    @Test
+    fun adminPanel_devicesTab_listsAccountDevicesAndInvokesRemoteControls() {
+        val busyDevice = RegisteredDevice(
+            id = "uid_bob_android1",
+            deviceId = "uid_bob_android1",
+            userId = "uid_bob",
+            ownerName = "Bob Creator",
+            ownerEmail = "bob@pulsecast.app",
+            deviceName = "Pixel 9 Pro",
+            platform = "android",
+            isOnline = true,
+            remoteStudioReady = true
+        )
+        val idleDevice = RegisteredDevice(
+            id = "uid_alice_web1",
+            deviceId = "uid_alice_web1",
+            userId = "uid_alice",
+            ownerName = "Alice Creator",
+            ownerEmail = "alice@pulsecast.app",
+            deviceName = "Chrome · Windows",
+            platform = "web",
+            isOnline = true,
+            remoteStudioReady = true
+        )
+        val activeSession = RemoteDeviceSession(
+            id = "REM-TEST1",
+            sessionId = "REM-TEST1",
+            adminId = "admin_1",
+            adminName = "Super Admin",
+            targetUserId = "uid_bob",
+            targetDeviceId = "uid_bob_android1",
+            targetDeviceName = "Pixel 9 Pro",
+            status = "active",
+            consentGranted = true,
+            cameraEnabled = true,
+            micEnabled = true,
+            cameraFacing = "front"
+        )
+        var connectedDeviceId = ""
+        var switchedCamera = false
+        var toggledMic = false
+        var toggledCam = false
+        var endedSessionId = ""
+
+        composeRule.setContent {
+            PulseCastTheme {
+                AdminPanelContent(
+                    currentUserId = "admin_1",
+                    currentUserEmail = "rsk755734@gmail.com",
+                    videosState = UiState.Success(emptyList()),
+                    creatorsState = UiState.Success(emptyList()),
+                    callsState = UiState.Success(emptyList()),
+                    usersState = UiState.Success(emptyList()),
+                    adminsState = UiState.Success(emptyList()),
+                    onToggleVideoVisibility = {},
+                    onDeleteVideo = {},
+                    onSetCreatorModeration = { _, _, _ -> },
+                    onForceEndCall = {},
+                    onDeleteCall = {},
+                    onGrantAdminRole = { _, _, _, _ -> },
+                    onRevokeAdminRole = {},
+                    devicesState = UiState.Success(listOf(busyDevice, idleDevice)),
+                    currentDeviceId = "admin_self_dev",
+                    activeRemoteSession = activeSession,
+                    onConnectDevice = { connectedDeviceId = it.deviceId },
+                    onSwitchRemoteCamera = { switchedCamera = true },
+                    onToggleRemoteMic = { toggledMic = true },
+                    onToggleRemoteCamera = { toggledCam = true },
+                    onEndRemoteSession = { endedSessionId = it.sessionId }
+                )
+            }
+        }
+
+        scrollAdminListTo("admin_tab_devices")
+        composeRule.onNodeWithTag("admin_tab_devices").performClick()
+
+        scrollAdminListTo("admin_remote_monitor_stage")
+        composeRule.onNodeWithTag("admin_remote_switch_cam_btn").performClick()
+        assertTrue(switchedCamera)
+        composeRule.onNodeWithTag("admin_remote_toggle_mic_btn").performClick()
+        assertTrue(toggledMic)
+        composeRule.onNodeWithTag("admin_remote_toggle_cam_btn").performClick()
+        assertTrue(toggledCam)
+        composeRule.onNodeWithTag("admin_end_remote_session_button").performClick()
+        assertEquals("REM-TEST1", endedSessionId)
+
+        scrollAdminListTo("admin_device_card_uid_bob_android1")
+        composeRule.onNodeWithTag("admin_connect_device_uid_bob_android1").assertIsNotEnabled()
+
+        scrollAdminListTo("admin_device_card_uid_alice_web1")
+        composeRule.onNodeWithTag("admin_connect_device_uid_alice_web1").performClick()
+        assertEquals("uid_alice_web1", connectedDeviceId)
+    }
+
+    @Test
+    fun targetRemoteConsentOverlay_pendingRequest_triggersDeclineCallback() {
+        val pending = RemoteDeviceSession(
+            id = "REM-PEND1",
+            sessionId = "REM-PEND1",
+            adminId = "admin_1",
+            adminName = "Super Admin",
+            targetUserId = "uid_bob",
+            targetDeviceId = "uid_bob_android1",
+            targetDeviceName = "Pixel 9 Pro",
+            status = "pending_approval",
+            consentGranted = false
+        )
+        var declined = false
+
+        composeRule.setContent {
+            PulseCastTheme {
+                TargetRemoteConsentOverlay(
+                    session = pending,
+                    signals = emptyList(),
+                    onApprove = {},
+                    onDecline = { declined = true },
+                    onStop = {},
+                    onSendSignal = { _, _, _, _, _ -> }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("remote_consent_allow_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("remote_consent_decline_button").performClick()
+        assertTrue(declined)
     }
 }

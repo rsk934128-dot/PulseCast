@@ -75,6 +75,7 @@ import com.example.calls.CallNotificationManager
 import com.example.calls.CallRingtoneController
 import com.example.calls.IncomingCallListenerService
 import com.example.calls.IncomingCallOverlay
+import com.example.calls.MessageNotificationCoordinator
 import com.example.calls.ScreenShareService
 import com.example.data.CallSession
 import com.example.data.PulseCastRepository
@@ -89,6 +90,7 @@ import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsScreen
 import com.example.ui.screens.MessagingScreen
 import com.example.ui.screens.StudioProfileScreen
+import com.example.ui.screens.TargetRemoteConsentOverlay
 import com.example.ui.screens.VideoFeedScreen
 import com.example.ui.theme.PulseCastTheme
 import com.google.firebase.Firebase
@@ -122,6 +124,14 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchCallIntent(intent: Intent?) {
         intent ?: return
+        if (intent.action == CallActionReceiver.ACTION_OPEN_CHAT) {
+            val chatId = intent.getStringExtra(CallActionReceiver.EXTRA_CHAT_ID).orEmpty().trim()
+            if (chatId.isNotEmpty()) {
+                CallNotificationManager(this).dismissMessageNotification(chatId)
+                CallActionBus.emitOpenChat(chatId)
+            }
+            return
+        }
         val roomCode = intent.getStringExtra(CallActionReceiver.EXTRA_ROOM_CODE).orEmpty().trim()
         val callAction = intent.getStringExtra(CallActionReceiver.EXTRA_CALL_ACTION) ?: intent.action
         if (roomCode.isEmpty()) return
@@ -204,6 +214,7 @@ fun AppNavigation() {
     LaunchedEffect(user?.uid) {
         if (user == null) {
             CallIncomingCoordinator.setSessionPrefs(context, null, false)
+            MessageNotificationCoordinator.reset()
             IncomingCallListenerService.stop(context)
         }
     }
@@ -268,7 +279,11 @@ private fun PulseCastMainShell(
     val inspectingCreator by viewModel.inspectingCreator.collectAsStateWithLifecycle()
     val likedVideoIds by viewModel.likedVideoIds.collectAsStateWithLifecycle()
     val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
+    val selectedChatId by viewModel.selectedChatId.collectAsStateWithLifecycle()
     val pendingNotificationAction by CallActionBus.pendingAction.collectAsStateWithLifecycle()
+    val pendingOpenChatId by CallActionBus.pendingOpenChatId.collectAsStateWithLifecycle()
+    val incomingOrActiveRemoteSession by viewModel.incomingOrActiveRemoteSession.collectAsStateWithLifecycle()
+    val targetRemoteSignals by viewModel.targetRemoteSignals.collectAsStateWithLifecycle()
 
     val creatorsById = remember(creatorsState, callParticipantProfiles) {
         buildMap {
@@ -289,10 +304,12 @@ private fun PulseCastMainShell(
     val callNotificationManager = remember(context) { CallNotificationManager(context) }
     val callRingtoneController = remember(context) { CallRingtoneController(context) }
 
+    val pushAlertsEnabled = (userAccount?.pushCallAlerts != false) || (userAccount?.pushMessageAlerts != false)
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted && userAccount?.pushCallAlerts != false) {
+        if (granted && pushAlertsEnabled) {
             IncomingCallListenerService.start(context)
         }
     }
@@ -309,13 +326,74 @@ private fun PulseCastMainShell(
         }
     }
 
-    val pushAlertsEnabled = userAccount?.pushCallAlerts != false
     LaunchedEffect(currentUserId, pushAlertsEnabled) {
+        viewModel.registerDeviceContext(context)
         CallIncomingCoordinator.setSessionPrefs(context, currentUserId, pushAlertsEnabled)
         if (pushAlertsEnabled) {
             IncomingCallListenerService.start(context)
         } else {
             IncomingCallListenerService.stop(context)
+        }
+    }
+
+    LaunchedEffect(currentTab, selectedChatId) {
+        MessageNotificationCoordinator.isViewingChatsTab = (currentTab == PulseTab.CHATS)
+        MessageNotificationCoordinator.activeOpenChatId = selectedChatId
+        if (currentTab == PulseTab.CHATS && !selectedChatId.isNullOrBlank()) {
+            callNotificationManager.dismissMessageNotification(selectedChatId!!)
+        }
+    }
+
+    LaunchedEffect(pendingOpenChatId) {
+        val chatId = pendingOpenChatId ?: return@LaunchedEffect
+        currentTab = PulseTab.CHATS
+        viewModel.selectChat(chatId)
+        callNotificationManager.dismissMessageNotification(chatId)
+        CallActionBus.clearOpenChat(chatId)
+    }
+
+    LaunchedEffect(viewModel) {
+        kotlinx.coroutines.flow.combine(
+            viewModel.chatsState,
+            viewModel.userAccountState
+        ) { state, account ->
+            state to (account?.pushMessageAlerts != false)
+        }.collect { (state, messageAlertsEnabled) ->
+            val threads = (state as? UiState.Success)?.data ?: return@collect
+            val newThreads = MessageNotificationCoordinator.collectNewIncomingThreads(
+                chats = threads,
+                currentUserId = currentUserId,
+                alertsEnabled = messageAlertsEnabled
+            )
+            for (chat in newThreads) {
+                if (MessageNotificationCoordinator.isActivelyViewingChat(chat.id)) {
+                    callNotificationManager.dismissMessageNotification(chat.id)
+                    continue
+                }
+                val senderId = chat.lastMessageSenderId.trim()
+                val liveCreators = (viewModel.creatorsState.value as? UiState.Success)?.data.orEmpty()
+                val profile = liveCreators.firstOrNull { it.userId == senderId }
+                    ?: viewModel.callParticipantProfiles.value[senderId]
+                val senderName = profile?.displayName?.takeIf { it.isNotBlank() }
+                    ?: MessageNotificationCoordinator.resolveSenderName(chat)
+                val senderAvatar = CallIncomingCoordinator.decodeAvatarBitmap(profile?.avatarBase64)
+                val timestampMs = (chat.lastMessageAt ?: chat.updatedAt)?.toDate()?.time
+                    ?: System.currentTimeMillis()
+                val isForeground = MessageNotificationCoordinator.isAppForeground
+                callNotificationManager.showIncomingMessageNotification(
+                    chatId = chat.id,
+                    senderName = senderName,
+                    threadTitle = chat.title,
+                    messageText = chat.lastMessageText,
+                    isGroup = chat.isGroup,
+                    senderAvatar = senderAvatar,
+                    timestampMs = timestampMs,
+                    silent = isForeground
+                )
+                if (isForeground || !callNotificationManager.hasNotificationPermission()) {
+                    callRingtoneController.playMessageNotificationTone()
+                }
+            }
         }
     }
 
@@ -403,13 +481,22 @@ private fun PulseCastMainShell(
     DisposableEffect(shellLifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> viewModel.setUserOnline(true)
-                Lifecycle.Event.ON_STOP -> viewModel.setUserOnline(false)
+                Lifecycle.Event.ON_START -> {
+                    MessageNotificationCoordinator.isAppForeground = true
+                    viewModel.setUserOnline(true)
+                    viewModel.setDeviceOnline(true)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    MessageNotificationCoordinator.isAppForeground = false
+                    viewModel.setUserOnline(false)
+                    viewModel.setDeviceOnline(false)
+                }
                 else -> Unit
             }
         }
         shellLifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            MessageNotificationCoordinator.isAppForeground = false
             shellLifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
@@ -635,6 +722,29 @@ private fun PulseCastMainShell(
                         onToggleLike = { video -> viewModel.toggleVideoLike(video.id) }
                     )
                 }
+            }
+
+            incomingOrActiveRemoteSession?.let { remoteSession ->
+                TargetRemoteConsentOverlay(
+                    session = remoteSession,
+                    signals = targetRemoteSignals,
+                    onApprove = { viewModel.respondToRemoteDeviceRequest(remoteSession, approve = true) },
+                    onDecline = { viewModel.respondToRemoteDeviceRequest(remoteSession, approve = false) },
+                    onStop = { viewModel.stopTargetRemoteDeviceSession(remoteSession) },
+                    onSendSignal = { type, sdp, sdpMid, sdpMLineIndex, candidate ->
+                        viewModel.sendRemoteDeviceSignal(
+                            sessionId = remoteSession.sessionId,
+                            senderRole = "device",
+                            recipientRole = "admin",
+                            type = type,
+                            sdp = sdp,
+                            sdpMid = sdpMid,
+                            sdpMLineIndex = sdpMLineIndex,
+                            candidate = candidate
+                        )
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
         }
     }

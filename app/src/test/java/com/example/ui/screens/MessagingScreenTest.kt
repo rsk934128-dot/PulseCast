@@ -205,4 +205,75 @@ class MessagingScreenTest {
             .assertIsDisplayed()
             .assertContentDescriptionEquals("Bob Rivera is offline")
     }
+
+    @Test
+    fun messageCopyAndSharedPhotoPreview_workForReceivedMessages() {
+        val sampleBmp = android.graphics.Bitmap.createBitmap(12, 12, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.CYAN)
+        }
+        val out = java.io.ByteArrayOutputStream()
+        sampleBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        val imageB64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+
+        val directChat = ChatThread(
+            id = "chat_dm_2",
+            title = "Bob Rivera",
+            isGroup = false,
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice", "Bob Rivera")
+        )
+        val messages = listOf(
+            ChatMessage(
+                id = "msg_copy_1",
+                chatId = "chat_dm_2",
+                senderId = "uid_bob",
+                senderName = "Bob Rivera",
+                messageType = "text",
+                text = "Studio link ready!",
+                participantIds = listOf("uid_alice", "uid_bob")
+            ),
+            ChatMessage(
+                id = "msg_photo_1",
+                chatId = "chat_dm_2",
+                senderId = "uid_bob",
+                senderName = "Bob Rivera",
+                messageType = "image",
+                text = "Shared photo",
+                imageBase64 = imageB64,
+                participantIds = listOf("uid_alice", "uid_bob")
+            )
+        )
+
+        var copiedText = ""
+        composeRule.setContent {
+            PulseCastTheme {
+                ChatConversationContent(
+                    chat = directChat,
+                    currentUserId = "uid_alice",
+                    messages = messages,
+                    participantProfiles = emptyMap(),
+                    onBack = {},
+                    onSendText = {},
+                    onPickImage = {},
+                    onToggleVoiceRecord = {},
+                    onPlayVoice = {},
+                    onStartCall = {},
+                    onCopyMessage = { copiedText = it }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("copy_message_msg_copy_1", useUnmergedTree = true).performClick()
+        assertEquals("Studio link ready!", copiedText)
+        composeRule.onNodeWithText("Copied").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("message_image_msg_photo_1", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("message_image_msg_photo_1", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_photo_fullscreen_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_photo_fullscreen_close").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_photo_fullscreen_dialog").assertDoesNotExist()
+    }
 }

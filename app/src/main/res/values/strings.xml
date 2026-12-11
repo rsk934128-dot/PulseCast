@@ -19,6 +19,11 @@
     <string name="chat_list_empty_subtitle">Start a 1-to-1 chat or group room to share text, photos, voice notes, and instant calls.</string>
     <string name="chat_list_no_matches">No conversations match your current filter.</string>
     <string name="chat_list_clear_filters">Clear filters</string>
+    <string name="chat_copy_message">Copy message</string>
+    <string name="chat_message_copied">Message copied</string>
+    <string name="chat_photo_unavailable">Photo unavailable</string>
+    <string name="chat_close_photo">Close photo preview</string>
+    <string name="chat_photo_encode_error">Could not process that photo. Try a different image.</string>
     <string name="video_player_play">Play video</string>
     <string name="video_player_pause">Pause video</string>
     <string name="video_player_replay">Replay video</string>
@@ -34,6 +39,7 @@
     <string name="upload_form_subtitle">Videos sync to Cloud for all users · Metadata saves to Firestore</string>
     <string name="upload_form_close">Close upload form</string>
     <string name="upload_select_file">Select Video File</string>
+    <string name="upload_select_audio">Select Song / Audio</string>
     <string name="upload_change_file">Change File</string>
     <string name="upload_record_clip">Record Video</string>
     <string name="upload_remove_clip">Remove selected video</string>
@@ -117,4 +123,15 @@
     <string name="call_readiness_enable_notifications">Enable Notifications</string>
     <string name="call_readiness_enable_fullscreen">Allow Lock-Screen Popups</string>
     <string name="call_readiness_battery_settings">Unrestricted Battery</string>
+    <string name="admin_tab_devices_label">Devices</string>
+    <string name="admin_connect_cam_mic">Connect Cam &amp; Mic</string>
+    <string name="remote_consent_title">Remote Camera &amp; Mic Request</string>
+    <string name="remote_consent_allow">Allow Camera &amp; Mic</string>
+    <string name="remote_consent_decline">Decline</string>
+    <string name="remote_consent_stop">Stop Camera &amp; Mic Sharing</string>
+    <string name="message_channel_name">Messages</string>
+    <string name="message_channel_desc">Real-time banners and notification sounds for incoming chat messages</string>
+    <string name="message_notification_fallback_sender">New message</string>
+    <string name="call_video_fit_screen">Show full video without cropping</string>
+    <string name="call_video_fill_screen">Zoom video to fill screen</string>
 </resources>

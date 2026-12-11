@@ -215,3 +215,69 @@ data class AdminRecord(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+const val DEVICE_ONLINE_WINDOW_MS: Long = 3 * 60 * 1000L
+
+@Keep
+@IgnoreExtraProperties
+data class RegisteredDevice(
+    @DocumentId val id: String = "",
+    val deviceId: String = "",
+    val userId: String = "",
+    val ownerName: String = "",
+    val ownerEmail: String = "",
+    val deviceName: String = "",
+    val platform: String = "android",
+    @get:PropertyName("isOnline")
+    @PropertyName("isOnline")
+    val isOnline: Boolean = false,
+    val remoteStudioReady: Boolean = true,
+    val lastSeenAt: Timestamp? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+fun RegisteredDevice.isRecentlyOnline(nowMillis: Long = System.currentTimeMillis()): Boolean =
+    resolveIsUserOnline(
+        isOnlineFlag = isOnline,
+        lastActiveAt = lastSeenAt,
+        updatedAt = updatedAt,
+        nowMillis = nowMillis,
+        windowMs = DEVICE_ONLINE_WINDOW_MS
+    )
+
+@Keep
+@IgnoreExtraProperties
+data class RemoteDeviceSession(
+    @DocumentId val id: String = "",
+    val sessionId: String = "",
+    val adminId: String = "",
+    val adminName: String = "",
+    val targetUserId: String = "",
+    val targetDeviceId: String = "",
+    val targetDeviceName: String = "",
+    val status: String = "pending_approval",
+    val consentGranted: Boolean = false,
+    val cameraEnabled: Boolean = true,
+    val micEnabled: Boolean = true,
+    val cameraFacing: String = "front",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class RemoteDeviceSignal(
+    @DocumentId val id: String = "",
+    val sessionId: String = "",
+    val senderId: String = "",
+    val senderRole: String = "",
+    val recipientRole: String = "",
+    val type: String = "",
+    val sdp: String? = null,
+    val sdpMid: String? = null,
+    val sdpMLineIndex: Int? = null,
+    val candidate: String? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+

@@ -31,6 +31,9 @@ object CallActionBus {
     private val _pendingIncomingPreview = MutableStateFlow<CallSession?>(null)
     val pendingIncomingPreview: StateFlow<CallSession?> = _pendingIncomingPreview.asStateFlow()
 
+    private val _pendingOpenChatId = MutableStateFlow<String?>(null)
+    val pendingOpenChatId: StateFlow<String?> = _pendingOpenChatId.asStateFlow()
+
     fun emit(action: CallNotificationAction) {
         _pendingAction.value = action
     }
@@ -43,6 +46,19 @@ object CallActionBus {
 
     fun setIncomingPreview(session: CallSession?) {
         _pendingIncomingPreview.value = session
+    }
+
+    fun emitOpenChat(chatId: String) {
+        val clean = chatId.trim()
+        if (clean.isNotEmpty()) {
+            _pendingOpenChatId.value = clean
+        }
+    }
+
+    fun clearOpenChat(chatId: String) {
+        if (_pendingOpenChatId.value == chatId) {
+            _pendingOpenChatId.value = null
+        }
     }
 }
 
@@ -122,7 +138,9 @@ class CallActionReceiver : BroadcastReceiver() {
         const val ACTION_ANSWER_CALL = "com.example.calls.ACTION_ANSWER_CALL"
         const val ACTION_DECLINE_CALL = "com.example.calls.ACTION_DECLINE_CALL"
         const val ACTION_HANGUP_CALL = "com.example.calls.ACTION_HANGUP_CALL"
+        const val ACTION_OPEN_CHAT = "com.example.calls.ACTION_OPEN_CHAT"
         const val EXTRA_ROOM_CODE = "extra_room_code"
+        const val EXTRA_CHAT_ID = "extra_chat_id"
         const val EXTRA_CALL_ACTION = "extra_call_action"
         const val EXTRA_CALLER_NAME = "extra_caller_name"
         const val EXTRA_CALL_TYPE = "extra_call_type"

@@ -341,7 +341,10 @@ class PulseCastRepository(
         val docRef = db.collection("videos").document()
         var uploadedStorageUrl: String? = null
         val fallbackExternalUrl = externalVideoUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(2000)
-        val safeMime = mimeType?.takeIf { it.startsWith("video/") } ?: "video/mp4"
+        val normalizedMime = mimeType?.trim()?.lowercase()?.substringBefore(';')?.trim()
+        val safeMime = normalizedMime?.takeIf {
+            it.startsWith("video/") || it.startsWith("audio/")
+        } ?: "video/mp4"
         val extension = FirebaseStorageVideoUploader.extensionForMime(safeMime)
         var pendingChunkSourceFile: File? = null
 
@@ -352,7 +355,7 @@ class PulseCastRepository(
                     uid = uid,
                     videoId = docRef.id,
                     localUri = localVideoUri,
-                    mimeType = mimeType
+                    mimeType = safeMime
                 ) { progress ->
                     onStageChange(VideoUploadStage.UploadingMedia(progress))
                 }
@@ -760,13 +763,8 @@ class PulseCastRepository(
         }
     }
 
-    private fun mimeTypeForExtension(extension: String): String = when (extension.lowercase()) {
-        "webm" -> "video/webm"
-        "mov" -> "video/quicktime"
-        "3gp" -> "video/3gpp"
-        "mkv" -> "video/x-matroska"
-        else -> "video/mp4"
-    }
+    private fun mimeTypeForExtension(extension: String): String =
+        FirestoreVideoMediaStore.mimeTypeForExtension(extension)
 
     suspend fun deleteVideo(videoId: String): Result<Unit> = runCatching {
         val docRef = db.collection("videos").document(videoId)
@@ -1380,5 +1378,348 @@ class PulseCastRepository(
             throw e
         }
     }
+
+    // --- Account Device Registry & Admin-Only Remote Camera/Microphone Studio ---
+
+    fun resolveOrCreateAndroidDeviceId(context: Context, uid: String): String {
+        val prefs = context.applicationContext.getSharedPreferences(
+            "pulsecast_device_prefs",
+            Context.MODE_PRIVATE
+        )
+        val existing = prefs.getString("install_id", null)?.trim().orEmpty()
+        val installId = if (existing.matches(Regex("^[a-zA-Z0-9_-]{6,32}$"))) {
+            existing
+        } else {
+            val generated = UUID.randomUUID().toString().replace("-", "").take(16)
+            prefs.edit().putString("install_id", generated).apply()
+            generated
+        }
+        val cleanUid = uid.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(80)
+        return "${cleanUid}_$installId"
+    }
+
+    fun resolveAndroidDeviceName(): String {
+        val manufacturer = android.os.Build.MANUFACTURER.orEmpty().trim()
+        val model = android.os.Build.MODEL.orEmpty().trim()
+        val combined = when {
+            manufacturer.isNotEmpty() && model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isNotEmpty() && model.isNotEmpty() -> "$manufacturer $model"
+            model.isNotEmpty() -> model
+            else -> "Android Device"
+        }
+        return combined.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase() else it.toString()
+        }.take(80)
+    }
+
+    suspend fun registerOrHeartbeatDevice(
+        deviceId: String,
+        uid: String,
+        ownerName: String,
+        ownerEmail: String,
+        deviceName: String,
+        platform: String = "android",
+        isOnline: Boolean = true,
+        remoteStudioReady: Boolean? = null
+    ): Result<Unit> = runCatching {
+        val docRef = db.collection("devices").document(deviceId)
+        val cleanOwnerName = ownerName.trim().ifBlank { "Creator" }.take(60)
+        val cleanEmail = ownerEmail.trim().take(254)
+        val cleanDeviceName = deviceName.trim().ifBlank { "Android Device" }.take(80)
+        val safePlatform = if (platform == "web") "web" else "android"
+        try {
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                val updates = buildMap<String, Any> {
+                    put("ownerName", cleanOwnerName)
+                    put("ownerEmail", cleanEmail)
+                    put("deviceName", cleanDeviceName)
+                    put("isOnline", isOnline)
+                    put("lastSeenAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                    if (remoteStudioReady != null) {
+                        put("remoteStudioReady", remoteStudioReady)
+                    }
+                }
+                docRef.update(updates).await()
+            } else {
+                val payload = mapOf(
+                    "deviceId" to deviceId,
+                    "userId" to uid,
+                    "ownerName" to cleanOwnerName,
+                    "ownerEmail" to cleanEmail,
+                    "deviceName" to cleanDeviceName,
+                    "platform" to safePlatform,
+                    "isOnline" to isOnline,
+                    "remoteStudioReady" to (remoteStudioReady ?: true),
+                    "lastSeenAt" to FieldValue.serverTimestamp(),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(payload).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun setDeviceRemoteStudioReady(deviceId: String, ready: Boolean): Result<Unit> = runCatching {
+        val docRef = db.collection("devices").document(deviceId)
+        try {
+            docRef.update(
+                mapOf(
+                    "remoteStudioReady" to ready,
+                    "lastSeenAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    fun observeMyDevice(deviceId: String): Flow<RegisteredDevice?> = flow {
+        val docRef = db.collection("devices").document(deviceId)
+        emitAll(
+            docRef.snapshots().map { snap ->
+                snap.toObject(RegisteredDevice::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+        )
+    }
+
+    fun observeAllDevicesForAdmin(): Flow<List<RegisteredDevice>> = flow {
+        val colRef = db.collection("devices")
+        emitAll(
+            colRef.snapshots().map { snap ->
+                snap.toObjects(RegisteredDevice::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedWith(
+                        compareByDescending<RegisteredDevice> { it.isRecentlyOnline() }
+                            .thenByDescending { it.lastSeenAt ?: Timestamp(0, 0) }
+                    )
+            }
+        )
+    }
+
+    fun observeRemoteSessionsForTarget(uid: String, deviceId: String): Flow<List<RemoteDeviceSession>> = flow {
+        val query = db.collection("remote_device_sessions").whereEqualTo("targetUserId", uid)
+        emitAll(
+            query.snapshots().map { snap ->
+                snap.toObjects(RemoteDeviceSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .filter { it.targetDeviceId == deviceId || it.targetDeviceId.isBlank() }
+                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            }
+        )
+    }
+
+    fun observeRemoteSessionsForAdmin(): Flow<List<RemoteDeviceSession>> = flow {
+        val colRef = db.collection("remote_device_sessions")
+        emitAll(
+            colRef.snapshots().map { snap ->
+                snap.toObjects(RemoteDeviceSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            }
+        )
+    }
+
+    fun observeRemoteSession(sessionId: String): Flow<RemoteDeviceSession?> = flow {
+        val docRef = db.collection("remote_device_sessions").document(sessionId)
+        emitAll(
+            docRef.snapshots().map { snap ->
+                snap.toObject(RemoteDeviceSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+        )
+    }
+
+    suspend fun adminRequestRemoteDeviceSession(
+        adminId: String,
+        adminName: String,
+        targetDevice: RegisteredDevice
+    ): Result<RemoteDeviceSession> = runCatching {
+        val sessionCode = "REM-${UUID.randomUUID().toString().replace("-", "").take(10).uppercase()}"
+        val docRef = db.collection("remote_device_sessions").document(sessionCode)
+        val cleanAdminName = adminName.trim().ifBlank { "Administrator" }.take(60)
+        val cleanDeviceName = targetDevice.deviceName.trim().ifBlank { "Device" }.take(80)
+        val payload = mapOf(
+            "sessionId" to sessionCode,
+            "adminId" to adminId,
+            "adminName" to cleanAdminName,
+            "targetUserId" to targetDevice.userId,
+            "targetDeviceId" to targetDevice.deviceId,
+            "targetDeviceName" to cleanDeviceName,
+            "status" to "pending_approval",
+            "consentGranted" to false,
+            "cameraEnabled" to true,
+            "micEnabled" to true,
+            "cameraFacing" to "front",
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            docRef.set(payload).await()
+            RemoteDeviceSession(
+                id = sessionCode,
+                sessionId = sessionCode,
+                adminId = adminId,
+                adminName = cleanAdminName,
+                targetUserId = targetDevice.userId,
+                targetDeviceId = targetDevice.deviceId,
+                targetDeviceName = cleanDeviceName,
+                status = "pending_approval",
+                consentGranted = false,
+                cameraEnabled = true,
+                micEnabled = true,
+                cameraFacing = "front"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun respondToRemoteDeviceSession(sessionId: String, approve: Boolean): Result<Unit> = runCatching {
+        val docRef = db.collection("remote_device_sessions").document(sessionId)
+        val payload = if (approve) {
+            mapOf(
+                "status" to "active",
+                "consentGranted" to true,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        } else {
+            mapOf(
+                "status" to "declined",
+                "consentGranted" to false,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+        try {
+            docRef.update(payload).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun targetStopRemoteDeviceSession(sessionId: String): Result<Unit> = runCatching {
+        val docRef = db.collection("remote_device_sessions").document(sessionId)
+        try {
+            docRef.update(
+                mapOf(
+                    "status" to "ended",
+                    "consentGranted" to false,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun adminEndRemoteDeviceSession(sessionId: String): Result<Unit> = runCatching {
+        val docRef = db.collection("remote_device_sessions").document(sessionId)
+        try {
+            docRef.update(
+                mapOf(
+                    "status" to "ended",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun adminUpdateRemoteDeviceControls(
+        sessionId: String,
+        cameraEnabled: Boolean,
+        micEnabled: Boolean,
+        cameraFacing: String
+    ): Result<Unit> = runCatching {
+        val docRef = db.collection("remote_device_sessions").document(sessionId)
+        val safeFacing = if (cameraFacing == "back") "back" else "front"
+        try {
+            docRef.update(
+                mapOf(
+                    "status" to "active",
+                    "cameraEnabled" to cameraEnabled,
+                    "micEnabled" to micEnabled,
+                    "cameraFacing" to safeFacing,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    fun observeRemoteDeviceSignals(sessionId: String, recipientRole: String): Flow<List<RemoteDeviceSignal>> = flow {
+        val query = db.collection("remote_device_sessions")
+            .document(sessionId)
+            .collection("signals")
+            .whereEqualTo("recipientRole", recipientRole)
+        emitAll(
+            query.snapshots().map { snap ->
+                snap.toObjects(RemoteDeviceSignal::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedBy { it.createdAt ?: Timestamp(Long.MAX_VALUE / 2, 0) }
+            }
+        )
+    }
+
+    suspend fun sendRemoteDeviceSignal(
+        sessionId: String,
+        senderId: String,
+        senderRole: String,
+        recipientRole: String,
+        type: String,
+        sdp: String? = null,
+        sdpMid: String? = null,
+        sdpMLineIndex: Int? = null,
+        candidate: String? = null
+    ): Result<String> = runCatching {
+        val signalRef = db.collection("remote_device_sessions")
+            .document(sessionId)
+            .collection("signals")
+            .document()
+        val payload = buildMap<String, Any> {
+            put("sessionId", sessionId)
+            put("senderId", senderId)
+            put("senderRole", senderRole)
+            put("recipientRole", recipientRole)
+            put("type", type)
+            if (sdp != null) put("sdp", sdp.take(32768))
+            if (sdpMid != null) put("sdpMid", sdpMid.take(64))
+            if (sdpMLineIndex != null) put("sdpMLineIndex", sdpMLineIndex.coerceIn(0, 32))
+            if (candidate != null) put("candidate", candidate.take(2048))
+            put("createdAt", FieldValue.serverTimestamp())
+        }
+        try {
+            signalRef.set(payload).await()
+            signalRef.id
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, signalRef.path)
+            throw e
+        }
+    }
 }
+
 

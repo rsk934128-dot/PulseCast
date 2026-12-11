@@ -4,12 +4,14 @@ import {
   Eye,
   EyeOff,
   Film,
+  MonitorSmartphone,
   PhoneOff,
   Search,
   ShieldCheck,
   Trash2,
   UserPlus,
   Users,
+  Video,
   X
 } from "lucide-react";
 import {
@@ -25,22 +27,26 @@ import {
 import {
   adminDeleteCallSession,
   adminGrantRole,
+  adminRequestRemoteDeviceSession,
   adminRevokeRole,
   adminUpdateCreatorModeration,
   adminUpdateVideoVisibility,
   deleteVideo,
-  endCallSession
+  endCallSession,
+  resolveIsDeviceOnline
 } from "../repository";
 import { formatDuration, toThumbnailDataUrl } from "../mediaUtils";
+import { AdminRemoteMonitorCard } from "./RemoteDeviceStage";
 import type {
   AdminRecord,
   CallSession,
   CreatorProfile,
   PublishedVideo,
+  RegisteredDevice,
   UserAccount
 } from "../types";
 
-type AdminSection = "videos" | "creators" | "calls" | "access";
+type AdminSection = "videos" | "creators" | "calls" | "devices" | "access";
 
 interface DailyActivityPoint {
   dateKey: string;
@@ -143,10 +149,13 @@ function ActivityTooltip({ active, payload, label }: ActivityTooltipProps) {
 
 interface AdminViewProps {
   currentUserId: string;
+  currentUserName: string;
   currentUserEmail: string;
+  currentDeviceId: string;
   videos: PublishedVideo[];
   creators: CreatorProfile[];
   calls: CallSession[];
+  devices: RegisteredDevice[];
   users: UserAccount[];
   admins: AdminRecord[];
   onNotify: (msg: string) => void;
@@ -154,16 +163,21 @@ interface AdminViewProps {
 
 export function AdminView({
   currentUserId,
+  currentUserName,
   currentUserEmail,
+  currentDeviceId,
   videos,
   creators,
   calls,
+  devices,
   users,
   admins,
   onNotify
 }: AdminViewProps) {
   const [section, setSection] = useState<AdminSection>("videos");
   const [search, setSearch] = useState("");
+  const [activeRemoteSessionId, setActiveRemoteSessionId] = useState<string | null>(null);
+  const [connectingDeviceId, setConnectingDeviceId] = useState<string | null>(null);
   const [showGrantModal, setShowGrantModal] = useState(false);
   const [grantUid, setGrantUid] = useState("");
   const [grantName, setGrantName] = useState("");
@@ -173,6 +187,7 @@ export function AdminView({
 
   const q = search.trim().toLowerCase();
   const activeCallCount = calls.filter((c) => c.status !== "ended").length;
+  const onlineDeviceCount = devices.filter((d) => resolveIsDeviceOnline(d)).length;
   const adminUidSet = new Set(admins.map((a) => a.userId));
 
   const activitySummary = useMemo(() => {
@@ -255,6 +270,13 @@ export function AdminView({
     (u.email || "").toLowerCase().includes(q) ||
     (u.userId || "").toLowerCase().includes(q)
   );
+  const filteredDevices = devices.filter((d) =>
+    !q ||
+    (d.deviceName || "").toLowerCase().includes(q) ||
+    (d.ownerName || "").toLowerCase().includes(q) ||
+    (d.ownerEmail || "").toLowerCase().includes(q) ||
+    (d.platform || "").toLowerCase().includes(q)
+  );
 
   const openGrantModal = (prefill?: UserAccount) => {
     setGrantUid(prefill?.userId || "");
@@ -323,6 +345,10 @@ export function AdminView({
           <div className="stat-card">
             <div className="stat-value">{activeCallCount}</div>
             <div className="stat-label">Active Calls</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-value">{onlineDeviceCount}/{devices.length}</div>
+            <div className="stat-label">Online Devices</div>
           </div>
           <div className="stat-card">
             <div className="stat-value">{Math.max(1, admins.length)}</div>
@@ -427,6 +453,13 @@ export function AdminView({
             onClick={() => setSection("calls")}
           >
             Call Rooms ({calls.length})
+          </button>
+          <button
+            type="button"
+            className={`chip ${section === "devices" ? "active" : ""}`}
+            onClick={() => setSection("devices")}
+          >
+            Devices ({devices.length})
           </button>
           <button
             type="button"
@@ -666,6 +699,101 @@ export function AdminView({
                           <Trash2 size={14} />
                         </button>
                       )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === "devices" && (
+        <div>
+          {activeRemoteSessionId && (
+            <AdminRemoteMonitorCard
+              sessionId={activeRemoteSessionId}
+              adminUserId={currentUserId}
+              onClose={() => setActiveRemoteSessionId(null)}
+              onNotify={onNotify}
+            />
+          )}
+
+          {filteredDevices.length === 0 ? (
+            <div className="empty-state">
+              <MonitorSmartphone size={32} style={{ color: "var(--accent-cyan)", marginBottom: 8 }} />
+              <h3>No account devices registered yet</h3>
+              <p>Sign in on an Android device or Web browser to manage its remote camera and microphone here.</p>
+            </div>
+          ) : (
+            <div className="calls-grid">
+              {filteredDevices.map((device) => {
+                const isOnline = resolveIsDeviceOnline(device);
+                const isCurrent = device.deviceId === currentDeviceId;
+                return (
+                  <div key={device.deviceId} className="card remote-device-card">
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <h3 style={{ fontSize: "1.02rem", margin: 0 }}>{device.deviceName}</h3>
+                          {isCurrent && <span className="badge">This browser</span>}
+                        </div>
+                        <div style={{ color: "var(--text-secondary)", fontSize: "0.82rem", marginTop: 4 }}>
+                          {device.ownerName} · {device.ownerEmail || device.userId}
+                        </div>
+                      </div>
+                      <span className={`badge ${isOnline ? "green" : "amber"}`}>
+                        {isOnline ? "Online" : "Offline"}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 10,
+                        marginTop: 14,
+                        flexWrap: "wrap"
+                      }}
+                    >
+                      <span style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                        {(device.platform || "web").toUpperCase()} ·{" "}
+                        {device.remoteStudioReady ? "Studio requests enabled" : "Paused by user"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!device.remoteStudioReady || connectingDeviceId === device.deviceId}
+                        onClick={async () => {
+                          setConnectingDeviceId(device.deviceId);
+                          try {
+                            const session = await adminRequestRemoteDeviceSession({
+                              adminId: currentUserId,
+                              adminName: currentUserName,
+                              targetDevice: device
+                            });
+                            setActiveRemoteSessionId(session.sessionId);
+                            onNotify(`Remote camera/mic request sent to ${device.deviceName}.`);
+                          } catch (err) {
+                            onNotify(
+                              err instanceof Error ? err.message : "Could not request device camera/mic."
+                            );
+                          } finally {
+                            setConnectingDeviceId(null);
+                          }
+                        }}
+                      >
+                        <Video size={14} />
+                        {connectingDeviceId === device.deviceId ? "Requesting..." : "Connect Cam & Mic"}
+                      </button>
                     </div>
                   </div>
                 );

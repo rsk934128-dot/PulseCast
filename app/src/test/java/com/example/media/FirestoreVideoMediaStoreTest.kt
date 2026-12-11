@@ -31,6 +31,12 @@ class FirestoreVideoMediaStoreTest {
         assertNotNull(unknownExt)
         assertEquals("mp4", unknownExt!!.extension)
 
+        val mp3Uri = FirestoreVideoMediaStore.buildFirestoreMediaUri("song_1", "MP3")
+        assertEquals("firestore://videos/song_1?ext=mp3", mp3Uri)
+        assertEquals("mp3", FirestoreVideoMediaStore.parseFirestoreMediaUri(mp3Uri)?.extension)
+        assertEquals("audio/mpeg", FirestoreVideoMediaStore.mimeTypeForExtension("mp3"))
+        assertEquals("audio/mp4", FirestoreVideoMediaStore.mimeTypeForExtension("m4a"))
+
         assertFalse(FirestoreVideoMediaStore.isFirestoreMediaUri("https://example.com/v.mp4"))
         assertNull(FirestoreVideoMediaStore.parseFirestoreMediaUri("https://example.com/v.mp4"))
         assertNull(FirestoreVideoMediaStore.parseFirestoreMediaUri("firestore://videos/"))

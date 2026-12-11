@@ -15,6 +15,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.CallSession
+import com.example.data.ChatThread
 import com.example.data.UserAccount
 import com.example.security.configureAppCheck
 import com.google.firebase.auth.FirebaseAuth
@@ -31,7 +32,7 @@ import kotlinx.coroutines.tasks.await
 
 /**
  * Foreground availability service that keeps listening to Firestore incoming call sessions
- * even when [com.example.MainActivity] is closed, minimized, or the device screen is locked.
+ * and incoming chat messages even when [com.example.MainActivity] is closed, minimized, or locked.
  */
 class IncomingCallListenerService : Service() {
 
@@ -45,17 +46,22 @@ class IncomingCallListenerService : Service() {
     private var activeUid: String? = null
     private var accountListener: ListenerRegistration? = null
     private var callsListener: ListenerRegistration? = null
+    private var chatsListener: ListenerRegistration? = null
     private var authGraceJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var pushCallAlertsEnabled: Boolean = true
+    private var pushMessageAlertsEnabled: Boolean = true
     private var lastClaimedRoomCode: String? = null
+
+    private val anyAlertsEnabled: Boolean
+        get() = pushCallAlertsEnabled || pushMessageAlertsEnabled
 
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         val nextUid = firebaseAuth.currentUser?.uid
         if (nextUid != null) {
             authGraceJob?.cancel()
             authGraceJob = null
-            CallIncomingCoordinator.setSessionPrefs(this, nextUid, pushCallAlertsEnabled)
+            CallIncomingCoordinator.setSessionPrefs(this, nextUid, anyAlertsEnabled)
             if (nextUid != activeUid) {
                 bindListenersForUser(nextUid)
             }
@@ -105,7 +111,7 @@ class IncomingCallListenerService : Service() {
         if (!currentUid.isNullOrBlank()) {
             authGraceJob?.cancel()
             authGraceJob = null
-            CallIncomingCoordinator.setSessionPrefs(this, currentUid, pushCallAlertsEnabled)
+            CallIncomingCoordinator.setSessionPrefs(this, currentUid, anyAlertsEnabled)
             bindListenersForUser(currentUid)
             return START_STICKY
         }
@@ -133,7 +139,7 @@ class IncomingCallListenerService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        val shouldKeepListening = pushCallAlertsEnabled &&
+        val shouldKeepListening = anyAlertsEnabled &&
             (auth.currentUser != null || CallIncomingCoordinator.isPersistedAlertsEnabled(this))
         if (!shouldKeepListening) return
 
@@ -158,7 +164,7 @@ class IncomingCallListenerService : Service() {
     }
 
     private fun bindListenersForUser(uid: String) {
-        if (activeUid == uid && callsListener != null) return
+        if (activeUid == uid && callsListener != null && chatsListener != null) return
         clearFirestoreListeners()
         activeUid = uid
 
@@ -168,11 +174,14 @@ class IncomingCallListenerService : Service() {
                 val account = runCatching { snapshot.toObject(UserAccount::class.java) }.getOrNull()
                 if (account != null) {
                     pushCallAlertsEnabled = account.pushCallAlerts
-                    CallIncomingCoordinator.setSessionPrefs(this, uid, pushCallAlertsEnabled)
+                    pushMessageAlertsEnabled = account.pushMessageAlerts
+                    CallIncomingCoordinator.setSessionPrefs(this, uid, anyAlertsEnabled)
                     val serverMs = (account.lastActiveAt ?: account.updatedAt)?.toDate()?.time
                     CallIncomingCoordinator.updateServerClockOffset(serverMs)
                     if (!pushCallAlertsEnabled) {
                         silenceIncomingCall()
+                    }
+                    if (!anyAlertsEnabled) {
                         stopListeningAndShutdown()
                     }
                 }
@@ -203,6 +212,68 @@ class IncomingCallListenerService : Service() {
                     silenceIncomingCall()
                 }
             }
+
+        chatsListener = db.collection("chats")
+            .whereArrayContains("participantIds", uid)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) return@addSnapshotListener
+                val threads = snapshot.documents.mapNotNull { doc ->
+                    runCatching {
+                        doc.toObject(ChatThread::class.java)?.copy(id = doc.id)
+                    }.getOrNull()
+                }
+                val newThreads = MessageNotificationCoordinator.collectNewIncomingThreads(
+                    chats = threads,
+                    currentUserId = uid,
+                    alertsEnabled = pushMessageAlertsEnabled
+                )
+                for (chat in newThreads) {
+                    if (MessageNotificationCoordinator.isActivelyViewingChat(chat.id)) {
+                        notificationManager.dismissMessageNotification(chat.id)
+                        continue
+                    }
+                    onIncomingMessageDetected(chat)
+                }
+            }
+    }
+
+    private fun onIncomingMessageDetected(chat: ChatThread) {
+        val senderId = chat.lastMessageSenderId.trim()
+        val fallbackSenderName = MessageNotificationCoordinator.resolveSenderName(chat)
+        val timestampMs = (chat.lastMessageAt ?: chat.updatedAt)?.toDate()?.time
+            ?: System.currentTimeMillis()
+
+        serviceScope.launch {
+            val creatorDoc = if (senderId.isNotBlank()) {
+                runCatching { db.collection("creators").document(senderId).get().await() }.getOrNull()
+            } else {
+                null
+            }
+            if (MessageNotificationCoordinator.isActivelyViewingChat(chat.id)) {
+                notificationManager.dismissMessageNotification(chat.id)
+                return@launch
+            }
+            val resolvedSender = creatorDoc?.getString("displayName")
+                ?.takeIf { it.isNotBlank() }
+                ?: fallbackSenderName
+            val avatarBitmap = CallIncomingCoordinator.decodeAvatarBitmap(
+                creatorDoc?.getString("avatarBase64")
+            )
+            val isForeground = MessageNotificationCoordinator.isAppForeground
+            notificationManager.showIncomingMessageNotification(
+                chatId = chat.id,
+                senderName = resolvedSender,
+                threadTitle = chat.title,
+                messageText = chat.lastMessageText,
+                isGroup = chat.isGroup,
+                senderAvatar = avatarBitmap,
+                timestampMs = timestampMs,
+                silent = isForeground
+            )
+            if (isForeground || !notificationManager.hasNotificationPermission()) {
+                ringtoneController.playMessageNotificationTone()
+            }
+        }
     }
 
     private fun onIncomingCallDetected(session: CallSession) {
@@ -280,6 +351,8 @@ class IncomingCallListenerService : Service() {
         accountListener = null
         callsListener?.remove()
         callsListener = null
+        chatsListener?.remove()
+        chatsListener = null
     }
 
     private fun stopListeningAndShutdown() {

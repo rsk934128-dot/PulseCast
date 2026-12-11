@@ -47,6 +47,9 @@ import com.example.data.AdminRecord
 import com.example.data.CallSession
 import com.example.data.CreatorProfile
 import com.example.data.PublishedVideo
+import com.example.data.RegisteredDevice
+import com.example.data.RemoteDeviceSession
+import com.example.data.RemoteDeviceSignal
 import com.example.data.UserAccount
 import com.example.ui.PulseCastViewModel
 import com.example.ui.UiState
@@ -55,6 +58,7 @@ enum class AdminSection(val label: String, val tag: String) {
     VIDEOS("Videos", "admin_tab_videos"),
     CREATORS("Creators", "admin_tab_creators"),
     CALLS("Calls", "admin_tab_calls"),
+    DEVICES("Devices", "admin_tab_devices"),
     ACCESS("Users & Admins", "admin_tab_access")
 }
 
@@ -68,6 +72,10 @@ fun AdminPanelScreen(
     val callsState by viewModel.adminCallsState.collectAsStateWithLifecycle()
     val usersState by viewModel.adminUsersState.collectAsStateWithLifecycle()
     val adminsState by viewModel.adminsListState.collectAsStateWithLifecycle()
+    val devicesState by viewModel.adminDevicesState.collectAsStateWithLifecycle()
+    val currentDeviceId by viewModel.currentDeviceId.collectAsStateWithLifecycle()
+    val activeRemoteSession by viewModel.activeAdminRemoteSession.collectAsStateWithLifecycle()
+    val remoteSignals by viewModel.adminRemoteSignals.collectAsStateWithLifecycle()
 
     AdminPanelContent(
         currentUserId = viewModel.currentUserId,
@@ -84,6 +92,27 @@ fun AdminPanelScreen(
         onDeleteCall = { viewModel.adminDeleteCallSession(it.id) },
         onGrantAdminRole = viewModel::adminGrantRole,
         onRevokeAdminRole = viewModel::adminRevokeRole,
+        devicesState = devicesState,
+        currentDeviceId = currentDeviceId,
+        activeRemoteSession = activeRemoteSession,
+        remoteSignals = remoteSignals,
+        onConnectDevice = viewModel::adminConnectToDevice,
+        onSwitchRemoteCamera = { session -> viewModel.adminSwitchRemoteCamera(session) },
+        onToggleRemoteMic = { session -> viewModel.adminToggleRemoteMic(session) },
+        onToggleRemoteCamera = { session -> viewModel.adminToggleRemoteCamera(session) },
+        onEndRemoteSession = { session -> viewModel.adminEndRemoteSession(session.sessionId) },
+        onSendRemoteSignal = { sessionId, type, sdp, sdpMid, sdpMLineIndex, candidate ->
+            viewModel.sendRemoteDeviceSignal(
+                sessionId = sessionId,
+                senderRole = "admin",
+                recipientRole = "device",
+                type = type,
+                sdp = sdp,
+                sdpMid = sdpMid,
+                sdpMLineIndex = sdpMLineIndex,
+                candidate = candidate
+            )
+        },
         modifier = modifier
     )
 }
@@ -105,7 +134,24 @@ fun AdminPanelContent(
     onDeleteCall: (CallSession) -> Unit,
     onGrantAdminRole: (uid: String, displayName: String, email: String, role: String) -> Unit,
     onRevokeAdminRole: (uid: String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    devicesState: UiState<List<RegisteredDevice>> = UiState.Success(emptyList()),
+    currentDeviceId: String? = null,
+    activeRemoteSession: RemoteDeviceSession? = null,
+    remoteSignals: List<RemoteDeviceSignal> = emptyList(),
+    onConnectDevice: (RegisteredDevice) -> Unit = {},
+    onSwitchRemoteCamera: (RemoteDeviceSession) -> Unit = {},
+    onToggleRemoteMic: (RemoteDeviceSession) -> Unit = {},
+    onToggleRemoteCamera: (RemoteDeviceSession) -> Unit = {},
+    onEndRemoteSession: (RemoteDeviceSession) -> Unit = {},
+    onSendRemoteSignal: (
+        sessionId: String,
+        type: String,
+        sdp: String?,
+        sdpMid: String?,
+        sdpMLineIndex: Int?,
+        candidate: String?
+    ) -> Unit = { _, _, _, _, _, _ -> }
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(AdminSection.VIDEOS) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -118,6 +164,7 @@ fun AdminPanelContent(
     val calls = (callsState as? UiState.Success)?.data ?: emptyList()
     val users = (usersState as? UiState.Success)?.data ?: emptyList()
     val admins = (adminsState as? UiState.Success)?.data ?: emptyList()
+    val devices = (devicesState as? UiState.Success)?.data ?: emptyList()
 
     val q = searchQuery.trim().lowercase()
     val filteredVideos = remember(videos, q) {
@@ -142,6 +189,15 @@ fun AdminPanelContent(
             it.roomCode.lowercase().contains(q) ||
                 it.hostName.lowercase().contains(q) ||
                 it.status.lowercase().contains(q)
+        }
+    }
+    val filteredDevices = remember(devices, q) {
+        if (q.isEmpty()) devices
+        else devices.filter {
+            it.deviceName.lowercase().contains(q) ||
+                it.ownerName.lowercase().contains(q) ||
+                it.ownerEmail.lowercase().contains(q) ||
+                it.platform.lowercase().contains(q)
         }
     }
     val filteredUsers = remember(users, q) {
@@ -278,6 +334,54 @@ fun AdminPanelContent(
                                         session = session,
                                         onForceEnd = { onForceEndCall(session) },
                                         onDeleteLog = { onDeleteCall(session) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AdminSection.DEVICES -> {
+                    activeRemoteSession?.let { liveRemote ->
+                        if (liveRemote.status != "ended") {
+                            item(key = "admin_remote_stage_${liveRemote.sessionId}") {
+                                AdminRemoteMonitorStage(
+                                    session = liveRemote,
+                                    signals = remoteSignals,
+                                    onSendSignal = { type, sdp, sdpMid, sdpMLineIndex, candidate ->
+                                        onSendRemoteSignal(
+                                            liveRemote.sessionId,
+                                            type,
+                                            sdp,
+                                            sdpMid,
+                                            sdpMLineIndex,
+                                            candidate
+                                        )
+                                    },
+                                    onSwitchCamera = { onSwitchRemoteCamera(liveRemote) },
+                                    onToggleMic = { onToggleRemoteMic(liveRemote) },
+                                    onToggleCamera = { onToggleRemoteCamera(liveRemote) },
+                                    onEndSession = { onEndRemoteSession(liveRemote) }
+                                )
+                            }
+                        }
+                    }
+
+                    when (devicesState) {
+                        UiState.Loading -> item { AdminLoadingBox() }
+                        is UiState.Error -> item { AdminErrorCard(devicesState.message) }
+                        is UiState.Success -> {
+                            if (filteredDevices.isEmpty()) {
+                                item { AdminEmptyCard("No account devices registered yet.") }
+                            } else {
+                                items(filteredDevices, key = { it.deviceId }) { device ->
+                                    AdminDeviceCard(
+                                        device = device,
+                                        isCurrentDevice = device.deviceId == currentDeviceId,
+                                        isBusy = activeRemoteSession != null &&
+                                            activeRemoteSession.targetDeviceId == device.deviceId &&
+                                            activeRemoteSession.status in listOf("pending_approval", "active"),
+                                        onConnectClick = { onConnectDevice(device) }
                                     )
                                 }
                             }

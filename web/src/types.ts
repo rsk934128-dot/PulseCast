@@ -126,3 +126,50 @@ export interface AdminRecord {
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
+
+export interface RegisteredDevice {
+  id: string;
+  deviceId: string;
+  userId: string;
+  ownerName: string;
+  ownerEmail: string;
+  deviceName: string;
+  platform: "android" | "web" | string;
+  isOnline: boolean;
+  remoteStudioReady: boolean;
+  lastSeenAt?: Timestamp | null;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface RemoteDeviceSession {
+  id: string;
+  sessionId: string;
+  adminId: string;
+  adminName: string;
+  targetUserId: string;
+  targetDeviceId: string;
+  targetDeviceName: string;
+  status: "pending_approval" | "active" | "ended" | "declined" | string;
+  consentGranted: boolean;
+  cameraEnabled: boolean;
+  micEnabled: boolean;
+  cameraFacing: "front" | "back" | string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface RemoteDeviceSignal {
+  id: string;
+  sessionId: string;
+  senderId: string;
+  senderRole: "admin" | "device" | string;
+  recipientRole: "admin" | "device" | string;
+  type: "offer" | "answer" | "candidate" | string;
+  sdp?: string | null;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  candidate?: string | null;
+  createdAt?: Timestamp | null;
+}
+

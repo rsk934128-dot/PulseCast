@@ -33,6 +33,7 @@ class CallRingtoneController(private val context: Context) {
     private var incomingSynthJob: Job? = null
     private var incomingTimeoutJob: Job? = null
     private var outgoingRingbackJob: Job? = null
+    private var messageToneJob: Job? = null
     private var toneGenerator: ToneGenerator? = null
     private var ringtoneAudioFocusRequest: android.media.AudioFocusRequest? = null
 
@@ -217,7 +218,83 @@ class CallRingtoneController(private val context: Context) {
         toneGenerator = null
     }
 
+    fun playMessageNotificationTone() {
+        if (isRinging) return
+        val audioManager = runCatching {
+            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull()
+        val ringerMode = runCatching { audioManager?.ringerMode }.getOrNull() ?: AudioManager.RINGER_MODE_NORMAL
+        if (ringerMode == AudioManager.RINGER_MODE_SILENT) return
+
+        runCatching {
+            val vibrator = getVibrator()
+            if (vibrator?.hasVibrator() == true) {
+                val pattern = longArrayOf(0L, 120L, 80L, 120L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(pattern, -1)
+                }
+            }
+        }
+
+        if (ringerMode == AudioManager.RINGER_MODE_VIBRATE) return
+
+        val notificationVolume = runCatching {
+            audioManager?.getStreamVolume(AudioManager.STREAM_NOTIFICATION) ?: 1
+        }.getOrDefault(1)
+        val audioMode = runCatching {
+            audioManager?.mode ?: AudioManager.MODE_NORMAL
+        }.getOrDefault(AudioManager.MODE_NORMAL)
+
+        val playedNative = if (notificationVolume > 0 && audioMode == AudioManager.MODE_NORMAL) {
+            runCatching {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION) ?: return@runCatching false
+                val ringtone = RingtoneManager.getRingtone(appContext, uri) ?: return@runCatching false
+                ringtone.audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                ringtone.play()
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        if (!playedNative) {
+            messageToneJob?.cancel()
+            val usage = if (audioMode == AudioManager.MODE_IN_COMMUNICATION) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            } else {
+                AudioAttributes.USAGE_MEDIA
+            }
+            messageToneJob = scope.launch(Dispatchers.Default) {
+                playDualToneBurst(
+                    freqA = 587.33,
+                    freqB = 880.0,
+                    durationMs = 110,
+                    amplitude = 0.28,
+                    usage = usage
+                )
+                delay(45L)
+                if (isActive) {
+                    playDualToneBurst(
+                        freqA = 783.99,
+                        freqB = 1046.50,
+                        durationMs = 170,
+                        amplitude = 0.28,
+                        usage = usage
+                    )
+                }
+            }
+        }
+    }
+
     fun release() {
+        messageToneJob?.cancel()
+        messageToneJob = null
         stopIncomingRingtone()
         stopOutgoingRingback()
         if (activeControllerRef === this) {

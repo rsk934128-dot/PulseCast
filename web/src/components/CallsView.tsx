@@ -5,6 +5,8 @@ import {
   Copy,
   Disc,
   Download,
+  Maximize2,
+  Minimize2,
   Mic,
   MicOff,
   MonitorOff,
@@ -12,6 +14,7 @@ import {
   Phone,
   PhoneOff,
   Radio,
+  Scan,
   Square,
   Users,
   Video,
@@ -177,7 +180,10 @@ export function CallsView({
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [completedRecording, setCompletedRecording] = useState<CallRecordingResult | null>(null);
+  const [videoFitMode, setVideoFitMode] = useState<"contain" | "cover">("contain");
+  const [isCallFullscreen, setIsCallFullscreen] = useState(false);
 
+  const videoStageRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -198,6 +204,25 @@ export function CallsView({
   const callActiveStartedAtRef = useRef<{ callId: string; startedAtMs: number } | null>(null);
   const isScreenSharingRef = useRef(false);
   isScreenSharingRef.current = isScreenSharing;
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      const stageEl = videoStageRef.current;
+      setIsCallFullscreen(Boolean(stageEl && document.fullscreenElement === stageEl));
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+  }, []);
+
+  const handleToggleCallFullscreen = () => {
+    const stageEl = videoStageRef.current;
+    if (!stageEl) return;
+    if (document.fullscreenElement === stageEl) {
+      void document.exitFullscreen().catch(() => {});
+    } else if (typeof stageEl.requestFullscreen === "function") {
+      void stageEl.requestFullscreen().catch(() => {});
+    }
+  };
 
   const creatorsById = useMemo(() => {
     const map = new Map<string, CreatorProfile>();
@@ -1757,11 +1782,16 @@ export function CallsView({
             </div>
           </div>
 
-          <div style={{ position: "relative", marginTop: 14 }}>
+          <div
+            ref={videoStageRef}
+            className={`call-video-stage ${hasVisibleVideoStage ? "has-video" : ""} ${
+              isCallFullscreen ? "is-fullscreen" : ""
+            }`}
+          >
             {hasRemoteVideo ? (
               <video
                 ref={remoteVideoRef}
-                className="camera-preview"
+                className={`camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`}
                 autoPlay
                 muted
                 playsInline
@@ -1769,7 +1799,7 @@ export function CallsView({
             ) : hasLiveLocalVideo ? (
               <video
                 ref={localVideoRef}
-                className="camera-preview"
+                className={`camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`}
                 autoPlay
                 muted
                 playsInline
@@ -1777,22 +1807,44 @@ export function CallsView({
               />
             ) : null}
 
+            {hasVisibleVideoStage && (
+              <div className="call-stage-toolbar">
+                <button
+                  type="button"
+                  className="call-stage-tool-btn"
+                  onClick={() =>
+                    setVideoFitMode((prev) => (prev === "contain" ? "cover" : "contain"))
+                  }
+                  title={
+                    videoFitMode === "contain"
+                      ? "Zoom video to fill stage"
+                      : "Fit entire video inside stage"
+                  }
+                >
+                  <Scan size={14} />
+                  {videoFitMode === "contain" ? "Full View" : "Zoom Fill"}
+                </button>
+                <button
+                  type="button"
+                  className="call-stage-tool-btn"
+                  onClick={handleToggleCallFullscreen}
+                  title={isCallFullscreen ? "Exit fullscreen" : "Expand fullscreen"}
+                  aria-label={isCallFullscreen ? "Exit fullscreen" : "Expand fullscreen"}
+                >
+                  {isCallFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                  {isCallFullscreen ? "Exit" : "Fullscreen"}
+                </button>
+              </div>
+            )}
+
             {hasRemoteVideo && hasLiveLocalVideo && (
               <video
                 ref={localVideoRef}
+                className="call-pip-video"
                 autoPlay
                 muted
                 playsInline
                 style={{
-                  position: "absolute",
-                  right: 14,
-                  bottom: 28,
-                  width: 128,
-                  height: 172,
-                  objectFit: "cover",
-                  borderRadius: 14,
-                  border: "2px solid var(--border-accent)",
-                  background: "#050810",
                   transform: isScreenSharing ? undefined : "scaleX(-1)"
                 }}
               />

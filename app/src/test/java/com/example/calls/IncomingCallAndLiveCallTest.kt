@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.CALL_RING_WINDOW_MS
 import com.example.data.CallSession
+import com.example.data.ChatThread
 import com.example.data.isFreshRingingForUser
 import com.example.ui.screens.ActiveCallStage
 import com.example.ui.theme.PulseCastTheme
@@ -342,5 +343,101 @@ class IncomingCallAndLiveCallTest {
         composeRule.onNodeWithTag("end_call_button").assertIsDisplayed().performClick()
 
         assertNotNull(endedWithDuration)
+    }
+
+    @Test
+    fun callNotificationManager_postsAndDismissesHighPriorityMessageNotification() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        val notificationManager = CallNotificationManager(app)
+        val systemNm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = shadowOf(systemNm)
+
+        notificationManager.showIncomingMessageNotification(
+            chatId = "chat_alice_bob",
+            senderName = "Alice Vance",
+            threadTitle = "Alice Vance",
+            messageText = "Hey! Ready for the studio stream?",
+            isGroup = false,
+            timestampMs = 1_750_000_000_000L
+        )
+
+        val channel = systemNm.getNotificationChannel(CallNotificationManager.MESSAGES_CHANNEL_ID)
+        assertNotNull(channel)
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, channel.importance)
+        assertEquals(1, shadowNm.allNotifications.size)
+        val posted = shadowNm.allNotifications.first()
+        val intent = shadowOf(posted.contentIntent).savedIntent
+        assertEquals(CallActionReceiver.ACTION_OPEN_CHAT, intent.action)
+        assertEquals("chat_alice_bob", intent.getStringExtra(CallActionReceiver.EXTRA_CHAT_ID))
+
+        notificationManager.dismissMessageNotification("chat_alice_bob")
+        assertEquals(0, shadowNm.allNotifications.size)
+
+        val ringtoneController = CallRingtoneController(app)
+        ringtoneController.playMessageNotificationTone()
+        ringtoneController.release()
+    }
+
+    @Test
+    fun messageNotificationCoordinator_seedsBaselineDeduplicatesAndChecksActiveChat() {
+        MessageNotificationCoordinator.reset()
+        MessageNotificationCoordinator.isAppForeground = true
+        MessageNotificationCoordinator.isViewingChatsTab = true
+        MessageNotificationCoordinator.activeOpenChatId = "chat_1"
+
+        assertTrue(MessageNotificationCoordinator.isActivelyViewingChat("chat_1"))
+        assertFalse(MessageNotificationCoordinator.isActivelyViewingChat("chat_2"))
+
+        val ts1 = Timestamp(Date(1_750_000_010_000L))
+        val ts2 = Timestamp(Date(1_750_000_020_000L))
+        val historical = ChatThread(
+            id = "chat_1",
+            title = "Alice",
+            lastMessageSenderId = "uid_alice",
+            lastMessageText = "Old message",
+            lastMessageAt = ts1
+        )
+        // Initial baseline sync must not alert
+        assertTrue(
+            MessageNotificationCoordinator.collectNewIncomingThreads(
+                chats = listOf(historical),
+                currentUserId = "uid_bob",
+                alertsEnabled = true
+            ).isEmpty()
+        )
+
+        val ownNew = historical.copy(
+            id = "chat_2",
+            lastMessageSenderId = "uid_bob",
+            lastMessageText = "Sent by me",
+            lastMessageAt = ts2
+        )
+        val incomingNew = ChatThread(
+            id = "chat_3",
+            title = "Carol",
+            lastMessageSenderId = "uid_carol",
+            lastMessageText = "Are you online?",
+            lastMessageAt = ts2
+        )
+        val firstTrigger = MessageNotificationCoordinator.collectNewIncomingThreads(
+            chats = listOf(historical, ownNew, incomingNew),
+            currentUserId = "uid_bob",
+            alertsEnabled = true
+        )
+        assertEquals(listOf("chat_3"), firstTrigger.map { it.id })
+
+        // Duplicate delivery from another observer must be deduplicated
+        assertTrue(
+            MessageNotificationCoordinator.collectNewIncomingThreads(
+                chats = listOf(historical, ownNew, incomingNew),
+                currentUserId = "uid_bob",
+                alertsEnabled = true
+            ).isEmpty()
+        )
+        MessageNotificationCoordinator.reset()
+        MessageNotificationCoordinator.isAppForeground = false
+        MessageNotificationCoordinator.isViewingChatsTab = false
     }
 }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.VideoLibrary
@@ -174,6 +175,17 @@ fun VideoUploadFormScreen(
         }
     }
 
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            if (category == "Studio") {
+                category = "Music"
+            }
+            ingestLocalVideo(uri)
+        }
+    }
+
     val coverPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -210,6 +222,9 @@ fun VideoUploadFormScreen(
             videoPicker.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
             )
+        },
+        onPickAudio = {
+            audioPicker.launch("audio/*")
         },
         onClearSelectedVideo = {
             localVideoUri = null
@@ -315,7 +330,8 @@ fun VideoUploadFormContent(
     onDismiss: () -> Unit,
     onSubmit: () -> Unit,
     modifier: Modifier = Modifier,
-    showInlinePlayerPreview: Boolean = true
+    showInlinePlayerPreview: Boolean = true,
+    onPickAudio: () -> Unit = {}
 ) {
     val isBusy = uploadState is VideoUploadUiState.Uploading ||
         uploadState is VideoUploadUiState.SavingMetadata
@@ -425,7 +441,9 @@ fun VideoUploadFormContent(
                                         stringResource(R.string.upload_change_file)
                                     } else {
                                         stringResource(R.string.upload_select_file)
-                                    }
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             OutlinedButton(
@@ -439,9 +457,24 @@ fun VideoUploadFormContent(
                                 Icon(Icons.Filled.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (thumbnailBase64 != null) "Cover Set" else stringResource(R.string.upload_change_cover)
+                                    text = if (thumbnailBase64 != null) "Cover Set" else stringResource(R.string.upload_change_cover),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = onPickAudio,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("pick_audio_button")
+                        ) {
+                            Icon(Icons.Filled.MusicNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.upload_select_audio))
                         }
 
                         recordPermissionContent()

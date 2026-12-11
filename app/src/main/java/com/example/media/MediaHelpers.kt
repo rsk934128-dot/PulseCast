@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -27,15 +28,33 @@ data class ExtractedVideoMeta(
 suspend fun encodeUriImageToBase64(
     context: Context,
     uri: Uri,
-    maxDimension: Int = 560,
-    quality: Int = 72
+    maxDimension: Int = 720,
+    quality: Int = 76
 ): String? = withContext(Dispatchers.IO) {
     try {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+        var sampleSize = 1
+        val outW = boundsOpts.outWidth
+        val outH = boundsOpts.outHeight
+        if (outW > 0 && outH > 0) {
+            val maxRaw = maxOf(outW, outH)
+            while (maxRaw / sampleSize > maxDimension * 2) {
+                sampleSize *= 2
+            }
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream)
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
         } ?: return@withContext null
 
-        bitmapToCompactBase64(rawBitmap, maxDimension, quality)
+        try {
+            bitmapToCompactBase64(rawBitmap, maxDimension, quality)
+        } finally {
+            rawBitmap.recycle()
+        }
     } catch (_: Exception) {
         null
     }
@@ -47,7 +66,7 @@ suspend fun extractVideoMetadata(
 ): ExtractedVideoMeta = withContext(Dispatchers.IO) {
     var displayName: String? = uri.lastPathSegment
     var sizeBytes: Long? = null
-    val mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+    var mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull()
 
     runCatching {
         context.contentResolver.query(
@@ -70,12 +89,36 @@ suspend fun extractVideoMetadata(
         }
     }
 
+    if (mimeType.isNullOrBlank() || mimeType == "application/octet-stream") {
+        val ext = displayName
+            ?.substringAfterLast('.', "")
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?: MimeTypeMap.getFileExtensionFromUrl(uri.toString())?.lowercase()
+        if (!ext.isNullOrBlank()) {
+            mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: when (ext) {
+                    "mp3" -> "audio/mpeg"
+                    "m4a" -> "audio/mp4"
+                    "aac" -> "audio/aac"
+                    "wav" -> "audio/wav"
+                    "ogg" -> "audio/ogg"
+                    "flac" -> "audio/flac"
+                    else -> mimeType
+                }
+        }
+    }
+
     val retriever = MediaMetadataRetriever()
     try {
         retriever.setDataSource(context, uri)
         val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
         val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             ?: retriever.frameAtTime
+            ?: retriever.embeddedPicture?.let { artBytes ->
+                runCatching { BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size) }.getOrNull()
+            }
         val thumbBase64 = frame?.let { bitmapToCompactBase64(it, 520, 70) }
         ExtractedVideoMeta(
             durationSec = (durationMs / 1000L).coerceAtLeast(1L),
@@ -126,30 +169,46 @@ private fun bitmapToCompactBase64(
     val width = bitmap.width
     val height = bitmap.height
     if (width <= 0 || height <= 0) return null
-    val scale = minOf(maxDimension.toFloat() / width, maxDimension.toFloat() / height, 1f)
-    val scaled = if (scale < 1f) {
-        Bitmap.createScaledBitmap(
-            bitmap,
-            (width * scale).toInt().coerceAtLeast(1),
-            (height * scale).toInt().coerceAtLeast(1),
-            true
-        )
-    } else {
-        bitmap
+
+    val dimensionSteps = listOf(
+        maxDimension,
+        (maxDimension * 0.72f).toInt().coerceAtLeast(320),
+        320
+    ).distinct()
+    val qualitySteps = listOf(quality, 60, 45, 32).distinct()
+
+    for (dim in dimensionSteps) {
+        val scale = minOf(dim.toFloat() / width, dim.toFloat() / height, 1f)
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (width * scale).toInt().coerceAtLeast(1),
+                (height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            bitmap
+        }
+        try {
+            val out = ByteArrayOutputStream()
+            for (q in qualitySteps) {
+                out.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, q, out)
+                val bytes = out.toByteArray()
+                if (bytes.size <= 180_000) {
+                    val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    if (encoded.length <= 245_000) {
+                        return encoded
+                    }
+                }
+            }
+        } finally {
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
     }
-    val out = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-    val bytes = out.toByteArray()
-    if (bytes.size > 175_000) {
-        out.reset()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
-    }
-    val finalBytes = out.toByteArray()
-    return if (finalBytes.size <= 185_000) {
-        Base64.encodeToString(finalBytes, Base64.NO_WRAP)
-    } else {
-        null
-    }
+    return null
 }
 
 fun formatDuration(seconds: Long): String {
