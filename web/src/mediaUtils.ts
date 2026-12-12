@@ -170,3 +170,70 @@ export async function encodeImageFileToBase64(file: File): Promise<string | null
   });
 }
 
+export const MAX_VOICE_NOTE_BASE64_LEN = 580_000;
+export const MAX_VOICE_RECORDING_SEC = 120;
+
+export function pickSupportedVoiceMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return undefined;
+  }
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/ogg;codecs=opus",
+    "audio/ogg",
+    "audio/mp4;codecs=mp4a.40.2",
+    "audio/mp4"
+  ];
+  return candidates.find((mime) => {
+    try {
+      return MediaRecorder.isTypeSupported(mime);
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function normalizeVoiceMimeType(mime?: string | null): string {
+  const base = (mime || "").split(";")[0].trim().toLowerCase();
+  if (/^audio\/[a-z0-9.+-]+$/.test(base) && base.length <= 64) {
+    return base;
+  }
+  return "audio/webm";
+}
+
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      const encoded = (commaIdx >= 0 ? result.slice(commaIdx + 1) : result).trim();
+      if (!encoded) {
+        reject(new Error("Recorded audio clip was empty."));
+        return;
+      }
+      resolve(encoded);
+    };
+    reader.onerror = () => reject(new Error("Failed to read recorded audio."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function base64ToAudioBlobUrl(base64?: string | null, mimeType?: string | null): string | null {
+  if (!base64 || !base64.trim()) return null;
+  try {
+    const trimmed = base64.trim();
+    const commaIdx = trimmed.indexOf(",");
+    const raw = commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : trimmed;
+    const binary = window.atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: normalizeVoiceMimeType(mimeType) });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}

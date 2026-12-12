@@ -143,8 +143,10 @@ class MainActivity : ComponentActivity() {
                 CallNotificationManager(this).dismissIncomingCallNotification()
                 CallActionBus.setIncomingPreview(null)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    (getSystemService(KEYGUARD_SERVICE) as? KeyguardManager)
-                        ?.requestDismissKeyguard(this, null)
+                    runCatching {
+                        (getSystemService(KEYGUARD_SERVICE) as? KeyguardManager)
+                            ?.requestDismissKeyguard(this, null)
+                    }
                 }
                 CallActionBus.emit(CallNotificationAction.Answer(roomCode))
             }
@@ -663,8 +665,10 @@ private fun PulseCastMainShell(
                             callNotificationManager.dismissIncomingCallNotification()
                             CallActionBus.setIncomingPreview(null)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && context is android.app.Activity) {
-                                (context.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? KeyguardManager)
-                                    ?.requestDismissKeyguard(context, null)
+                                runCatching {
+                                    (context.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? KeyguardManager)
+                                        ?.requestDismissKeyguard(context, null)
+                                }
                             }
                             viewModel.acceptIncomingCall(ringingCall)
                             currentTab = PulseTab.CALLS

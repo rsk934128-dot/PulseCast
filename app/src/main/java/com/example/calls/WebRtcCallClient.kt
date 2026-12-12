@@ -10,12 +10,15 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.data.CallSignal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,7 +76,8 @@ class WebRtcCallClient(
     ) -> Unit
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val clientJob = SupervisorJob()
+    private val scope = CoroutineScope(clientJob + Dispatchers.Main.immediate)
 
     private val _connectionState = MutableStateFlow(RtcConnectionState.WAITING_FOR_PEER)
     val connectionState: StateFlow<RtcConnectionState> = _connectionState.asStateFlow()
@@ -123,8 +127,11 @@ class WebRtcCallClient(
     private var previousMicMute: Boolean = false
     private var audioFocusRequest: AudioFocusRequest? = null
 
+    @Volatile
     private var isDisposed = false
+    @Volatile
     private var isInitialized = false
+    @Volatile
     private var isCameraCapturing = false
     private var isMuted = false
     private var isSpeakerOn = initialVideoEnabled
@@ -244,11 +251,55 @@ class WebRtcCallClient(
             }
 
             val egl = eglBase ?: EglBase.create().also { eglBase = it }
-            val adm = audioDeviceModule ?: JavaAudioDeviceModule.builder(appContext)
-                .setUseHardwareAcousticEchoCanceler(true)
-                .setUseHardwareNoiseSuppressor(true)
-                .createAudioDeviceModule()
-                .also { audioDeviceModule = it }
+            val adm = audioDeviceModule ?: run {
+                val recordErrorCallback = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                    override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+                        Log.w(TAG, "AudioRecord init error: $errorMessage")
+                    }
+
+                    override fun onWebRtcAudioRecordStartError(
+                        errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                        errorMessage: String?
+                    ) {
+                        Log.w(TAG, "AudioRecord start error ($errorCode): $errorMessage")
+                    }
+
+                    override fun onWebRtcAudioRecordError(errorMessage: String?) {
+                        Log.w(TAG, "AudioRecord error: $errorMessage")
+                    }
+                }
+                val trackErrorCallback = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                    override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                        Log.w(TAG, "AudioTrack init error: $errorMessage")
+                    }
+
+                    override fun onWebRtcAudioTrackStartError(
+                        errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                        errorMessage: String?
+                    ) {
+                        Log.w(TAG, "AudioTrack start error ($errorCode): $errorMessage")
+                    }
+
+                    override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                        Log.w(TAG, "AudioTrack error: $errorMessage")
+                    }
+                }
+                runCatching {
+                    JavaAudioDeviceModule.builder(appContext)
+                        .setUseHardwareAcousticEchoCanceler(true)
+                        .setUseHardwareNoiseSuppressor(true)
+                        .setAudioRecordErrorCallback(recordErrorCallback)
+                        .setAudioTrackErrorCallback(trackErrorCallback)
+                        .createAudioDeviceModule()
+                }.getOrElse {
+                    JavaAudioDeviceModule.builder(appContext)
+                        .setUseHardwareAcousticEchoCanceler(false)
+                        .setUseHardwareNoiseSuppressor(false)
+                        .setAudioRecordErrorCallback(recordErrorCallback)
+                        .setAudioTrackErrorCallback(trackErrorCallback)
+                        .createAudioDeviceModule()
+                }.also { audioDeviceModule = it }
+            }
 
             if (peerConnectionFactory == null) {
                 peerConnectionFactory = PeerConnectionFactory.builder()
@@ -274,12 +325,13 @@ class WebRtcCallClient(
         val formats = runCatching { enumerator.getSupportedFormats(deviceName) }.getOrNull().orEmpty()
         if (formats.isEmpty()) return Triple(640, 480, 24)
         val best = formats.minByOrNull { format ->
-            val targetPixels = 1280 * 720
+            val targetPixels = 960 * 540
             val diff = kotlin.math.abs(format.width * format.height - targetPixels)
-            val hdPenalty = if (format.width > 1920 || format.height > 1920) 2_000_000 else 0
+            val hdPenalty = if (format.width > 1280 || format.height > 720) 4_000_000 else 0
             diff + hdPenalty
         } ?: return Triple(640, 480, 24)
-        val maxFps = (best.framerate.max / 1000).coerceIn(15, 30)
+        val rawFps = if (best.framerate.max > 1000) best.framerate.max / 1000 else best.framerate.max
+        val maxFps = rawFps.coerceIn(15, 30)
         return Triple(best.width, best.height, maxFps)
     }
 
@@ -288,6 +340,7 @@ class WebRtcCallClient(
     private var captureFps = 24
 
     private fun startLocalVideoCaptureIfPermitted(factory: PeerConnectionFactory, egl: EglBase) {
+        if (isDisposed) return
         val hasCamera = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.CAMERA
@@ -315,10 +368,12 @@ class WebRtcCallClient(
                 add(Camera2Enumerator(appContext))
             }
             add(Camera1Enumerator(true))
+            add(Camera1Enumerator(false))
         }
 
         val cameraEventsHandler = object : CameraVideoCapturer.CameraEventsHandler {
             override fun onCameraError(errorDescription: String?) {
+                if (isDisposed) return
                 Log.w(TAG, "Camera runtime error: $errorDescription")
                 isCameraCapturing = false
                 if (!errorDescription.isNullOrBlank()) {
@@ -327,16 +382,19 @@ class WebRtcCallClient(
             }
 
             override fun onCameraDisconnected() {
+                if (isDisposed) return
                 isCameraCapturing = false
             }
 
             override fun onCameraFreezed(errorDescription: String?) {
+                if (isDisposed) return
                 Log.w(TAG, "Camera freeze detected: $errorDescription")
             }
 
             override fun onCameraOpening(cameraName: String?) {}
 
             override fun onFirstFrameAvailable() {
+                if (isDisposed) return
                 _cameraError.value = null
             }
 
@@ -347,6 +405,7 @@ class WebRtcCallClient(
 
         var lastFailure: Throwable? = null
         for (enumerator in enumerators) {
+            if (isDisposed) return
             val deviceName = runCatching {
                 val names = enumerator.deviceNames
                 if (isFrontFacingCamera) {
@@ -376,6 +435,7 @@ class WebRtcCallClient(
                 captureFps = fps
                 capturer.initialize(texHelper, appContext, videoSource.capturerObserver)
                 capturer.startCapture(w, h, fps)
+                if (isDisposed) error("Disposed while starting camera")
                 val track = factory.createVideoTrack("pulsecast_video_$selfUid", videoSource).apply {
                     setEnabled(isVideoEnabled)
                 }
@@ -405,7 +465,9 @@ class WebRtcCallClient(
         }
 
         isCameraCapturing = false
-        _cameraError.value = lastFailure?.localizedMessage ?: "Camera device is unavailable"
+        if (!isDisposed) {
+            _cameraError.value = lastFailure?.localizedMessage ?: "Camera device is unavailable"
+        }
     }
 
     fun retryCamera() {
@@ -621,46 +683,60 @@ class WebRtcCallClient(
                     _connectionState.value = RtcConnectionState.CONNECTING
                     val offerDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
                     val applyRemoteOffer = {
-                        pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
-                            override fun onSetSuccess() {
-                                flushPendingCandidates(signal.senderId, pc)
-                                val constraints = MediaConstraints().apply {
-                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-                                }
-                                pc.createAnswer(object : SimpleSdpObserver("createAnswer") {
-                                    override fun onCreateSuccess(answerDesc: SessionDescription?) {
-                                        if (answerDesc == null || isDisposed) return
-                                        pc.setLocalDescription(object : SimpleSdpObserver("setLocalAnswer") {
-                                            override fun onSetSuccess() {
-                                                refreshRemoteVideoTrack()
-                                                scope.launch {
-                                                    onSendSignal(
-                                                        signal.senderId,
-                                                        "answer",
-                                                        answerDesc.description,
-                                                        null,
-                                                        null,
-                                                        null
-                                                    )
+                        if (!isDisposed) {
+                            runCatching {
+                                pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteOffer") {
+                                    override fun onSetSuccess() {
+                                        if (isDisposed) return
+                                        flushPendingCandidates(signal.senderId, pc)
+                                        val constraints = MediaConstraints().apply {
+                                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+                                        }
+                                        runCatching {
+                                            pc.createAnswer(object : SimpleSdpObserver("createAnswer") {
+                                                override fun onCreateSuccess(desc: SessionDescription?) {
+                                                    if (desc == null || isDisposed) return
+                                                    runCatching {
+                                                        pc.setLocalDescription(object : SimpleSdpObserver("setLocalAnswer") {
+                                                            override fun onSetSuccess() {
+                                                                if (isDisposed) return
+                                                                scope.launch {
+                                                                    if (isDisposed) return@launch
+                                                                    refreshRemoteVideoTrack()
+                                                                    onSendSignal(
+                                                                        signal.senderId,
+                                                                        "answer",
+                                                                        desc.description,
+                                                                        null,
+                                                                        null,
+                                                                        null
+                                                                    )
+                                                                }
+                                                            }
+                                                        }, desc)
+                                                    }
                                                 }
-                                            }
-                                        }, answerDesc)
+                                            }, constraints)
+                                        }
                                     }
-                                }, constraints)
+                                }, offerDesc)
                             }
-                        }, offerDesc)
+                        }
                     }
-                    if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+                    val sigState = runCatching { pc.signalingState() }.getOrNull()
+                    if (sigState != null && sigState != PeerConnection.SignalingState.STABLE) {
                         val isPolite = selfUid > signal.senderId
                         if (!isPolite) {
                             continue
                         }
-                        pc.setLocalDescription(object : SimpleSdpObserver("rollbackOffer") {
-                            override fun onSetSuccess() {
-                                applyRemoteOffer()
-                            }
-                        }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+                        runCatching {
+                            pc.setLocalDescription(object : SimpleSdpObserver("rollbackOffer") {
+                                override fun onSetSuccess() {
+                                    applyRemoteOffer()
+                                }
+                            }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+                        }
                     } else {
                         applyRemoteOffer()
                     }
@@ -669,21 +745,26 @@ class WebRtcCallClient(
                 "answer" -> {
                     val sdp = signal.sdp ?: continue
                     val pc = peerConnections[signal.senderId] ?: continue
-                    if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) continue
+                    val sigState = runCatching { pc.signalingState() }.getOrNull()
+                    if (sigState != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) continue
                     val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
-                    pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteAnswer") {
-                        override fun onSetSuccess() {
-                            flushPendingCandidates(signal.senderId, pc)
-                            scope.launch {
-                                refreshRemoteVideoTrack()
-                                if (pc.signalingState() == PeerConnection.SignalingState.STABLE &&
-                                    pendingOfferPeers.remove(signal.senderId)
-                                ) {
-                                    createAndSendOffer(signal.senderId, pc)
+                    runCatching {
+                        pc.setRemoteDescription(object : SimpleSdpObserver("setRemoteAnswer") {
+                            override fun onSetSuccess() {
+                                if (isDisposed) return
+                                flushPendingCandidates(signal.senderId, pc)
+                                scope.launch {
+                                    if (isDisposed) return@launch
+                                    refreshRemoteVideoTrack()
+                                    if (runCatching { pc.signalingState() }.getOrNull() == PeerConnection.SignalingState.STABLE &&
+                                        pendingOfferPeers.remove(signal.senderId)
+                                    ) {
+                                        createAndSendOffer(signal.senderId, pc)
+                                    }
                                 }
                             }
-                        }
-                    }, answerDesc)
+                        }, answerDesc)
+                    }
                 }
 
                 "candidate" -> {
@@ -692,8 +773,8 @@ class WebRtcCallClient(
                     val sdpMLineIndex = signal.sdpMLineIndex ?: 0
                     val ice = IceCandidate(sdpMid, sdpMLineIndex, candidateText)
                     val pc = peerConnections[signal.senderId]
-                    if (pc != null && pc.remoteDescription != null) {
-                        pc.addIceCandidate(ice)
+                    if (pc != null && runCatching { pc.remoteDescription != null }.getOrDefault(false)) {
+                        runCatching { pc.addIceCandidate(ice) }
                     } else {
                         pendingIceCandidates.getOrPut(signal.senderId) { mutableListOf() }.add(ice)
                     }
@@ -704,7 +785,8 @@ class WebRtcCallClient(
 
     private fun createAndSendOffer(peerId: String, pc: PeerConnection) {
         if (isDisposed) return
-        if (pc.signalingState() != PeerConnection.SignalingState.STABLE || !offerInFlightPeers.add(peerId)) {
+        val sigState = runCatching { pc.signalingState() }.getOrNull() ?: return
+        if (sigState != PeerConnection.SignalingState.STABLE || !offerInFlightPeers.add(peerId)) {
             pendingOfferPeers.add(peerId)
             return
         }
@@ -712,50 +794,65 @@ class WebRtcCallClient(
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
         }
-        pc.createOffer(object : SimpleSdpObserver("createOffer") {
-            override fun onCreateSuccess(offerDesc: SessionDescription?) {
-                if (offerDesc == null || isDisposed) {
-                    offerInFlightPeers.remove(peerId)
-                    return
-                }
-                if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
-                    offerInFlightPeers.remove(peerId)
-                    pendingOfferPeers.add(peerId)
-                    return
-                }
-                pc.setLocalDescription(object : SimpleSdpObserver("setLocalOffer") {
-                    override fun onSetSuccess() {
+        runCatching {
+            pc.createOffer(object : SimpleSdpObserver("createOffer") {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    if (desc == null || isDisposed) {
                         offerInFlightPeers.remove(peerId)
-                        scope.launch {
-                            onSendSignal(
-                                peerId,
-                                "offer",
-                                offerDesc.description,
-                                null,
-                                null,
-                                null
-                            )
-                        }
+                        return
                     }
-
-                    override fun onSetFailure(error: String?) {
-                        super.onSetFailure(error)
+                    if (runCatching { pc.signalingState() }.getOrNull() != PeerConnection.SignalingState.STABLE) {
                         offerInFlightPeers.remove(peerId)
                         pendingOfferPeers.add(peerId)
+                        return
                     }
-                }, offerDesc)
-            }
+                    runCatching {
+                        pc.setLocalDescription(object : SimpleSdpObserver("setLocalOffer") {
+                            override fun onSetSuccess() {
+                                offerInFlightPeers.remove(peerId)
+                                if (isDisposed) return
+                                scope.launch {
+                                    if (isDisposed) return@launch
+                                    onSendSignal(
+                                        peerId,
+                                        "offer",
+                                        desc.description,
+                                        null,
+                                        null,
+                                        null
+                                    )
+                                }
+                            }
 
-            override fun onCreateFailure(error: String?) {
-                super.onCreateFailure(error)
-                offerInFlightPeers.remove(peerId)
-            }
-        }, constraints)
+                            override fun onSetFailure(error: String?) {
+                                super.onSetFailure(error)
+                                offerInFlightPeers.remove(peerId)
+                                pendingOfferPeers.add(peerId)
+                            }
+                        }, desc)
+                    }.onFailure {
+                        offerInFlightPeers.remove(peerId)
+                    }
+                }
+
+                override fun onCreateFailure(error: String?) {
+                    super.onCreateFailure(error)
+                    offerInFlightPeers.remove(peerId)
+                }
+            }, constraints)
+        }.onFailure {
+            offerInFlightPeers.remove(peerId)
+        }
     }
 
     private fun flushPendingCandidates(peerId: String, pc: PeerConnection) {
+        if (isDisposed) return
         val queued = pendingIceCandidates.remove(peerId) ?: return
-        queued.forEach { pc.addIceCandidate(it) }
+        queued.forEach { candidate ->
+            if (!isDisposed) {
+                runCatching { pc.addIceCandidate(candidate) }
+            }
+        }
     }
 
     private fun getOrCreatePeerConnection(peerId: String): PeerConnection? {
@@ -776,6 +873,7 @@ class WebRtcCallClient(
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {
                 if (state == PeerConnection.SignalingState.STABLE && !isDisposed) {
                     scope.launch {
+                        if (isDisposed) return@launch
                         refreshRemoteVideoTrack()
                         if (pendingOfferPeers.remove(peerId)) {
                             createAndSendOffer(peerId, pcOrNull() ?: return@launch)
@@ -787,13 +885,16 @@ class WebRtcCallClient(
             private fun pcOrNull(): PeerConnection? = peerConnections[peerId]
 
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+                if (isDisposed) return
                 when (newState) {
                     PeerConnection.IceConnectionState.CHECKING ->
                         _connectionState.value = RtcConnectionState.CONNECTING
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
                         _connectionState.value = RtcConnectionState.CONNECTED
-                        scope.launch { refreshRemoteVideoTrack() }
+                        scope.launch {
+                            if (!isDisposed) refreshRemoteVideoTrack()
+                        }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED ->
                         _connectionState.value = RtcConnectionState.RECONNECTING
@@ -810,6 +911,7 @@ class WebRtcCallClient(
             override fun onIceCandidate(candidate: IceCandidate?) {
                 if (candidate == null || isDisposed) return
                 scope.launch {
+                    if (isDisposed) return@launch
                     onSendSignal(
                         peerId,
                         "candidate",
@@ -824,16 +926,21 @@ class WebRtcCallClient(
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
 
             override fun onAddStream(stream: MediaStream?) {
-                val remoteVideo = stream?.videoTracks?.firstOrNull()
-                if (remoteVideo != null && remoteVideo.state() == MediaStreamTrack.State.LIVE) {
-                    scope.launch {
+                if (isDisposed) return
+                val remoteVideo = stream?.videoTracks?.firstOrNull() ?: return
+                scope.launch {
+                    if (isDisposed) return@launch
+                    if (runCatching { remoteVideo.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)) {
                         updateRemoteVideoTrackIfChanged(remoteVideo)
                     }
                 }
             }
 
             override fun onRemoveStream(stream: MediaStream?) {
-                scope.launch { refreshRemoteVideoTrack() }
+                if (isDisposed) return
+                scope.launch {
+                    if (!isDisposed) refreshRemoteVideoTrack()
+                }
             }
 
             override fun onDataChannel(channel: DataChannel?) {}
@@ -841,19 +948,27 @@ class WebRtcCallClient(
             override fun onRenegotiationNeeded() {}
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                if (isDisposed) return
                 val track = receiver?.track()
-                if (track is VideoTrack && track.state() == MediaStreamTrack.State.LIVE) {
+                if (track is VideoTrack) {
                     scope.launch {
-                        updateRemoteVideoTrackIfChanged(track)
+                        if (isDisposed) return@launch
+                        if (runCatching { track.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)) {
+                            updateRemoteVideoTrackIfChanged(track)
+                        }
                     }
                 }
             }
 
             override fun onTrack(transceiver: RtpTransceiver?) {
+                if (isDisposed) return
                 val track = transceiver?.receiver?.track()
-                if (track is VideoTrack && track.state() == MediaStreamTrack.State.LIVE) {
+                if (track is VideoTrack) {
                     scope.launch {
-                        updateRemoteVideoTrackIfChanged(track)
+                        if (isDisposed) return@launch
+                        if (runCatching { track.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)) {
+                            updateRemoteVideoTrackIfChanged(track)
+                        }
                     }
                 }
             }
@@ -899,19 +1014,25 @@ class WebRtcCallClient(
     }
 
     private fun updateRemoteVideoTrackIfChanged(candidate: VideoTrack?) {
+        if (isDisposed) return
+        val liveCandidate = candidate?.takeIf {
+            runCatching { it.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)
+        }
         val current = _remoteVideoTrack.value
-        if (current === candidate) return
+        if (current === liveCandidate) return
         if (current != null &&
-            candidate != null &&
-            current.id() == candidate.id() &&
-            current.state() == MediaStreamTrack.State.LIVE
+            liveCandidate != null &&
+            runCatching {
+                current.id() == liveCandidate.id() && current.state() == MediaStreamTrack.State.LIVE
+            }.getOrDefault(false)
         ) {
             return
         }
-        _remoteVideoTrack.value = candidate
+        _remoteVideoTrack.value = liveCandidate
     }
 
     private fun refreshRemoteVideoTrack() {
+        if (isDisposed) return
         val activeTrack = peerConnections.values
             .flatMap { pc -> runCatching { pc.transceivers }.getOrDefault(emptyList()) }
             .firstOrNull { transceiver ->
@@ -919,7 +1040,9 @@ class WebRtcCallClient(
                     return@firstOrNull false
                 }
                 val track = transceiver.receiver?.track() as? VideoTrack ?: return@firstOrNull false
-                if (track.state() != MediaStreamTrack.State.LIVE) return@firstOrNull false
+                if (!runCatching { track.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)) {
+                    return@firstOrNull false
+                }
                 val currentDir = transceiver.currentDirection
                 if (currentDir != null) {
                     currentDir == RtpTransceiver.RtpTransceiverDirection.RECV_ONLY ||
@@ -1018,35 +1141,39 @@ class WebRtcCallClient(
     }
 
     private fun configureAudioRouting(speakerByDefault: Boolean) {
-        val manager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val manager = runCatching {
+            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull() ?: return
         audioManager = manager
-        previousAudioMode = manager.mode
-        @Suppress("DEPRECATION")
-        previousSpeakerphone = manager.isSpeakerphoneOn
-        previousMicMute = manager.isMicrophoneMute
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .build()
-            audioFocusRequest = focusReq
-            manager.requestAudioFocus(focusReq)
-        } else {
+        runCatching {
+            previousAudioMode = manager.mode
             @Suppress("DEPRECATION")
-            manager.requestAudioFocus(
-                null,
-                AudioManager.STREAM_VOICE_CALL,
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-            )
-        }
+            previousSpeakerphone = manager.isSpeakerphoneOn
+            previousMicMute = manager.isMicrophoneMute
 
-        manager.mode = AudioManager.MODE_IN_COMMUNICATION
-        runCatching { manager.isMicrophoneMute = isMuted }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .build()
+                audioFocusRequest = focusReq
+                manager.requestAudioFocus(focusReq)
+            } else {
+                @Suppress("DEPRECATION")
+                manager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            manager.isMicrophoneMute = isMuted
+        }
         applySpeakerRouting(speakerByDefault)
     }
 
@@ -1079,6 +1206,17 @@ class WebRtcCallClient(
         _isScreenSharing.value = false
         _isMediaReady.value = false
 
+        clientJob.cancel()
+
+        runCatching { localAudioTrack?.setEnabled(false) }
+        runCatching { cameraVideoTrack?.setEnabled(false) }
+        runCatching { screenVideoTrack?.setEnabled(false) }
+
+        isCameraCapturing = false
+        runCatching { videoCapturer?.stopCapture() }
+        runCatching { videoCapturer?.dispose() }
+        videoCapturer = null
+
         releaseScreenResources()
         ScreenShareService.stop(appContext)
 
@@ -1088,13 +1226,10 @@ class WebRtcCallClient(
         }
         peerConnections.clear()
         pendingIceCandidates.clear()
+        offeredPeers.clear()
         offerInFlightPeers.clear()
         pendingOfferPeers.clear()
-
-        isCameraCapturing = false
-        runCatching { videoCapturer?.stopCapture() }
-        runCatching { videoCapturer?.dispose() }
-        videoCapturer = null
+        processedSignalIds.clear()
 
         runCatching { cameraVideoTrack?.dispose() }
         cameraVideoTrack = null
@@ -1117,8 +1252,13 @@ class WebRtcCallClient(
         runCatching { peerConnectionFactory?.dispose() }
         peerConnectionFactory = null
 
-        runCatching { eglBase?.release() }
+        val eglToRelease = eglBase
         eglBase = null
+        if (eglToRelease != null) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                runCatching { eglToRelease.release() }
+            }, 150L)
+        }
 
         audioManager?.let { manager ->
             runCatching {

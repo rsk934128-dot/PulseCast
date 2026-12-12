@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.drawable.ColorDrawable
 import android.media.projection.MediaProjectionManager
@@ -66,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -100,6 +102,7 @@ import com.example.ui.theme.EmeraldMint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.webrtc.EglBase
+import org.webrtc.MediaStreamTrack
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
@@ -715,22 +718,7 @@ internal fun ActiveCallStage(
             "Microphone access is required for live audio calls."
         },
         autoRequestOnLaunch = true,
-        deniedContent = { permScope ->
-            ActiveCallStageContent(
-                session = session,
-                currentUserId = currentUserId,
-                signals = signals,
-                isCameraEnabled = isCameraEnabled,
-                onToggleCamera = { isCameraEnabled = !isCameraEnabled },
-                onSendSignal = onSendSignal,
-                permScope = permScope,
-                onEndCall = onEndCall,
-                modifier = modifier,
-                peerPhotoUrl = peerPhotoUrl,
-                peerAvatarBase64 = peerAvatarBase64,
-                peerFallbackName = peerFallbackName
-            )
-        }
+        alwaysRenderContent = true
     ) { permScope ->
         ActiveCallStageContent(
             session = session,
@@ -805,12 +793,6 @@ private fun ActiveCallStageContent(
             rtcClient.setMuted(isMuted)
             rtcClient.setSpeakerphone(isSpeakerOn)
             rtcClient.setCameraEnabled(isCameraEnabled && hasCameraPerm)
-        }
-    }
-
-    LaunchedEffect(isCameraEnabled, hasCameraPerm, permScope.permanentlyDenied) {
-        if (isCameraEnabled && !hasCameraPerm && !permScope.permanentlyDenied) {
-            permScope.requestPermissions()
         }
     }
 
@@ -889,20 +871,26 @@ private fun ActiveCallStageContent(
             }
     }
 
+    val liveLocalVideoTrack = localVideoTrack?.takeIf {
+        runCatching { it.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)
+    }
+    val liveRemoteVideoTrack = remoteVideoTrack?.takeIf {
+        runCatching { it.state() == MediaStreamTrack.State.LIVE }.getOrDefault(false)
+    }
     val showLocalVideoSurface = (isScreenSharing || (isCameraEnabled && hasCameraPerm)) &&
-        localVideoTrack != null
-    val primaryVideoTrack = remoteVideoTrack ?: if (showLocalVideoSurface) localVideoTrack else null
+        liveLocalVideoTrack != null
+    val primaryVideoTrack = liveRemoteVideoTrack ?: if (showLocalVideoSurface) liveLocalVideoTrack else null
     val hasActiveVideoSurface = rtcClient.eglBase != null && primaryVideoTrack != null
 
     DisposableEffect(context, hasActiveVideoSurface) {
-        val window = (context as? Activity)?.window
+        val window = context.findActivity()?.window
         val previousBackground = window?.decorView?.background
         if (hasActiveVideoSurface && window != null) {
-            window.setBackgroundDrawable(ColorDrawable(0xFF050810.toInt()))
+            runCatching { window.setBackgroundDrawable(ColorDrawable(0xFF050810.toInt())) }
         }
         onDispose {
             if (hasActiveVideoSurface && window != null) {
-                window.setBackgroundDrawable(previousBackground)
+                runCatching { window.setBackgroundDrawable(previousBackground) }
             }
         }
     }
@@ -929,7 +917,7 @@ private fun ActiveCallStageContent(
         when {
             primaryVideoTrack != null && rtcClient.eglBase != null -> {
                 val eglContext = rtcClient.eglBase!!.eglBaseContext
-                val isShowingRemote = remoteVideoTrack != null
+                val isShowingRemote = liveRemoteVideoTrack != null
                 val primaryMirror = if (isShowingRemote || isScreenSharing) false else isFrontCamera
                 val primaryScaling = if (fitVideoToScreen) {
                     RendererCommon.ScalingType.SCALE_ASPECT_FIT
@@ -947,28 +935,30 @@ private fun ActiveCallStageContent(
                         .testTag(if (isShowingRemote) "webrtc_remote_video_surface" else "webrtc_local_video_surface")
                 )
                 if (isShowingRemote && showLocalVideoSurface) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .statusBarsPadding()
-                            .padding(top = 84.dp, end = 16.dp)
-                            .size(width = 112.dp, height = 164.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .border(
-                                width = 1.5.dp,
-                                color = Color.White.copy(alpha = 0.55f),
-                                shape = RoundedCornerShape(16.dp)
+                    liveLocalVideoTrack?.let { pipTrack ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .padding(top = 84.dp, end = 16.dp)
+                                .size(width = 112.dp, height = 164.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .border(
+                                    width = 1.5.dp,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                                .testTag("local_video_pip_surface")
+                        ) {
+                            WebRtcVideoSurface(
+                                videoTrack = pipTrack,
+                                eglContext = eglContext,
+                                mirror = if (isScreenSharing) false else isFrontCamera,
+                                scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                                isOverlay = true,
+                                modifier = Modifier.fillMaxSize()
                             )
-                            .testTag("local_video_pip_surface")
-                    ) {
-                        WebRtcVideoSurface(
-                            videoTrack = localVideoTrack!!,
-                            eglContext = eglContext,
-                            mirror = if (isScreenSharing) false else isFrontCamera,
-                            scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
-                            isOverlay = true,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        }
                     }
                 }
             }
@@ -1329,42 +1319,64 @@ private fun WebRtcVideoSurface(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val renderState = remember { SurfaceRenderState() }
-    val renderer = remember(eglContext, isOverlay) {
-        SurfaceViewRenderer(context).apply {
-            init(eglContext, null)
-            setScalingType(scalingType)
-            setEnableHardwareScaler(false)
-            setZOrderMediaOverlay(isOverlay)
-        }
-    }
-
-    DisposableEffect(renderer, videoTrack) {
-        videoTrack.addSink(renderer)
-        onDispose {
-            runCatching { videoTrack.removeSink(renderer) }
-            runCatching { renderer.clearImage() }
-        }
-    }
-
-    DisposableEffect(renderer) {
-        onDispose {
-            runCatching { renderer.release() }
-        }
-    }
-
-    AndroidView(
-        factory = { renderer },
-        update = { view ->
-            if (renderState.mirror != mirror) {
-                renderState.mirror = mirror
-                view.setMirror(mirror)
+    val trackIdentity = System.identityHashCode(videoTrack)
+    key(eglContext, isOverlay, trackIdentity) {
+        val renderState = remember { SurfaceRenderState() }
+        var isInitialized by remember { mutableStateOf(false) }
+        var isReleased by remember { mutableStateOf(false) }
+        val renderer = remember {
+            SurfaceViewRenderer(context).apply {
+                isInitialized = runCatching {
+                    init(eglContext, null)
+                    setScalingType(scalingType)
+                    setEnableHardwareScaler(false)
+                    setZOrderMediaOverlay(isOverlay)
+                    true
+                }.getOrDefault(false)
             }
-            if (renderState.scalingType != scalingType) {
-                renderState.scalingType = scalingType
-                view.setScalingType(scalingType)
+        }
+
+        DisposableEffect(renderer, videoTrack) {
+            var sinkAttached = false
+            val isTrackLive = runCatching {
+                videoTrack.state() == MediaStreamTrack.State.LIVE
+            }.getOrDefault(false)
+            if (isInitialized && !isReleased && isTrackLive) {
+                sinkAttached = runCatching {
+                    videoTrack.addSink(renderer)
+                    true
+                }.getOrDefault(false)
             }
-        },
-        modifier = modifier
-    )
+            onDispose {
+                isReleased = true
+                if (sinkAttached) {
+                    runCatching { videoTrack.removeSink(renderer) }
+                }
+                runCatching { renderer.clearImage() }
+                runCatching { renderer.release() }
+            }
+        }
+
+        AndroidView(
+            factory = { renderer },
+            update = { view ->
+                if (!isInitialized || isReleased) return@AndroidView
+                if (renderState.mirror != mirror) {
+                    renderState.mirror = mirror
+                    runCatching { view.setMirror(mirror) }
+                }
+                if (renderState.scalingType != scalingType) {
+                    renderState.scalingType = scalingType
+                    runCatching { view.setScalingType(scalingType) }
+                }
+            },
+            modifier = modifier
+        )
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

@@ -130,6 +130,8 @@
         "text": { "type": "string" },
         "imageBase64": { "type": "string" },
         "voiceDurationSec": { "type": "integer" },
+        "voiceBase64": { "type": "string", "description": "Compact Base64-encoded browser or mobile voice note audio" },
+        "voiceMimeType": { "type": "string", "description": "Audio MIME type (e.g. audio/webm, audio/mp4)" },
         "participantIds": { "type": "array" },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }

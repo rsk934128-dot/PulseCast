@@ -209,6 +209,46 @@ class IncomingCallAndLiveCallTest {
     }
 
     @Test
+    fun activeVideoCallStage_permissionGrantTransition_remainsStableAndEndsCleanly() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        val session = CallSession(
+            id = "PULSE-9904",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-9904",
+            callType = "video",
+            status = "active",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice Vance", "Bob Rivera")
+        )
+        var endedWithDuration: Long? = null
+
+        composeRule.setContent {
+            PulseCastTheme {
+                ActiveCallStage(
+                    session = session,
+                    currentUserId = "uid_bob",
+                    onEndCall = { endedWithDuration = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("active_call_stage").assertIsDisplayed()
+        composeRule.onNodeWithTag("active_call_grant_permissions_button").assertIsDisplayed()
+
+        // Simulate user granting Camera + Microphone while incoming/active video call stage is mounted
+        shadowOf(app).grantPermissions(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        )
+        composeRule.onNodeWithTag("toggle_camera_button").performClick()
+        composeRule.onNodeWithTag("toggle_camera_button").performClick()
+        composeRule.onNodeWithTag("end_call_button").assertIsDisplayed().performClick()
+
+        assertNotNull(endedWithDuration)
+    }
+
+    @Test
     fun callIncomingCoordinator_selectsFreshCallAndRespectsDismissalAndActiveRoom() {
         val nowMs = 1_750_000_000_000L
         val freshTimestamp = Timestamp(Date(nowMs - 4_000L))

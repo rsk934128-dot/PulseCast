@@ -1,9 +1,40 @@
 import { useEffect, useRef, useState } from "react";
-import { Bell, Check, Copy, Image as ImageIcon, MessageSquare, Mic, Plus, Search, Send, Users, X } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Copy,
+  Image as ImageIcon,
+  MessageSquare,
+  Mic,
+  Plus,
+  Search,
+  Send,
+  Square,
+  Trash2,
+  Users,
+  X
+} from "lucide-react";
 import { callAudio } from "../callAudio";
-import { encodeImageFileToBase64, formatDuration, toThumbnailDataUrl } from "../mediaUtils";
+import {
+  blobToBase64,
+  encodeImageFileToBase64,
+  formatDuration,
+  MAX_VOICE_NOTE_BASE64_LEN,
+  MAX_VOICE_RECORDING_SEC,
+  normalizeVoiceMimeType,
+  pickSupportedVoiceMimeType,
+  toThumbnailDataUrl
+} from "../mediaUtils";
 import { createChatThread, observeMessages, sendMessage } from "../repository";
 import type { ChatMessage, ChatThread, CreatorProfile } from "../types";
+import { VoiceNotePlayer } from "./VoiceNotePlayer";
+
+interface RecordedVoiceDraft {
+  blob: Blob;
+  mimeType: string;
+  durationSec: number;
+  previewUrl: string;
+}
 
 interface ChatsViewProps {
   uid: string;
@@ -60,15 +91,66 @@ export function ChatsView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [activeVoiceId, setActiveVoiceId] = useState<string | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
+  const [recordedVoice, setRecordedVoice] = useState<RecordedVoiceDraft | null>(null);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported"
   );
   const endRef = useRef<HTMLDivElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartMsRef = useRef<number>(0);
+  const stopActionRef = useRef<"preview" | "send" | "discard">("preview");
 
   const effectiveSelectedChatId =
     controlledSelectedChatId !== undefined ? controlledSelectedChatId : internalSelectedChatId;
+
+  const stopMicResources = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const stream = mediaStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  };
+
+  const clearRecordedVoice = () => {
+    setRecordedVoice((prev) => {
+      if (prev?.previewUrl) {
+        URL.revokeObjectURL(prev.previewUrl);
+      }
+      return null;
+    });
+    setActiveVoiceId((prev) => (prev === "voice_draft_preview" ? null : prev));
+  };
+
+  const cancelVoiceRecording = () => {
+    stopActionRef.current = "discard";
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== "inactive") {
+      try {
+        mr.stop();
+      } catch {
+        stopMicResources();
+      }
+    } else {
+      stopMicResources();
+    }
+    voiceChunksRef.current = [];
+    setIsRecordingVoice(false);
+    setRecordingElapsedSec(0);
+    clearRecordedVoice();
+  };
 
   const selectChat = (chatId: string | null) => {
     void callAudio.unlock();
@@ -97,6 +179,8 @@ export function ChatsView({
   const activeChat = chats.find((c) => c.id === effectiveSelectedChatId) || chats[0] || null;
 
   useEffect(() => {
+    cancelVoiceRecording();
+    setActiveVoiceId(null);
     if (!activeChat) {
       setMessages([]);
       return;
@@ -113,6 +197,22 @@ export function ChatsView({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      stopActionRef.current = "discard";
+      const mr = mediaRecorderRef.current;
+      if (mr && mr.state !== "inactive") {
+        try {
+          mr.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stopMicResources();
+      setRecordedVoice((prev) => {
+        if (prev?.previewUrl) {
+          URL.revokeObjectURL(prev.previewUrl);
+        }
+        return null;
+      });
     };
   }, []);
 
@@ -125,9 +225,188 @@ export function ChatsView({
     );
   });
 
+  const sendVoiceBlob = async (blob: Blob, mimeType: string, durationSec: number) => {
+    if (!activeChat) return;
+    if (blob.size <= 0) {
+      onNotify("Recorded voice note was empty. Please try again.");
+      return;
+    }
+    setSending(true);
+    try {
+      const voiceBase64 = await blobToBase64(blob);
+      if (voiceBase64.length > MAX_VOICE_NOTE_BASE64_LEN) {
+        onNotify("Voice note exceeds the size limit. Please keep voice notes under 2 minutes.");
+        return;
+      }
+      await sendMessage({
+        chatId: activeChat.id,
+        uid,
+        senderName: creatorName,
+        participantIds: activeChat.participantIds || [],
+        messageType: "voice",
+        text: "",
+        voiceDurationSec: Math.max(1, durationSec),
+        voiceBase64,
+        voiceMimeType: normalizeVoiceMimeType(mimeType)
+      });
+      clearRecordedVoice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to send voice note.");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStartVoiceRecording = async () => {
+    if (!activeChat || sending || isRecordingVoice) return;
+    requestChatAlertsPermission();
+    setActiveVoiceId(null);
+    clearRecordedVoice();
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      onNotify("Browser microphone recording is not supported on this device.");
+      return;
+    }
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        onNotify("Microphone permission denied. Please allow microphone access to record voice notes.");
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        onNotify("No microphone was detected on this device.");
+      } else {
+        onNotify("Could not access microphone for voice recording.");
+      }
+      return;
+    }
+
+    const preferredMime = pickSupportedVoiceMimeType();
+    let recorder: MediaRecorder;
+    try {
+      const options: MediaRecorderOptions = { audioBitsPerSecond: 24000 };
+      if (preferredMime) options.mimeType = preferredMime;
+      recorder = new MediaRecorder(stream, options);
+    } catch {
+      try {
+        recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
+      } catch {
+        stream.getTracks().forEach((t) => t.stop());
+        onNotify("Could not initialize audio recorder in this browser.");
+        return;
+      }
+    }
+
+    mediaStreamRef.current = stream;
+    mediaRecorderRef.current = recorder;
+    voiceChunksRef.current = [];
+    stopActionRef.current = "preview";
+    recordStartMsRef.current = Date.now();
+    setRecordingElapsedSec(0);
+    setIsRecordingVoice(true);
+
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        voiceChunksRef.current.push(event.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      stopMicResources();
+      setIsRecordingVoice(false);
+      setRecordingElapsedSec(0);
+      onNotify("Microphone recording encountered an error.");
+    };
+
+    recorder.onstop = () => {
+      const action = stopActionRef.current;
+      const chunks = voiceChunksRef.current.slice();
+      const recordedMime = normalizeVoiceMimeType(recorder.mimeType || preferredMime);
+      const elapsedSec = Math.max(
+        1,
+        Math.min(MAX_VOICE_RECORDING_SEC, Math.round((Date.now() - recordStartMsRef.current) / 1000))
+      );
+
+      stopMicResources();
+      voiceChunksRef.current = [];
+      setIsRecordingVoice(false);
+      setRecordingElapsedSec(0);
+
+      if (action === "discard" || chunks.length === 0) {
+        return;
+      }
+
+      const blob = new Blob(chunks, { type: recordedMime });
+      if (action === "send") {
+        void sendVoiceBlob(blob, recordedMime, elapsedSec);
+      } else {
+        const previewUrl = URL.createObjectURL(blob);
+        setRecordedVoice({
+          blob,
+          mimeType: recordedMime,
+          durationSec: elapsedSec,
+          previewUrl
+        });
+      }
+    };
+
+    recorder.start(250);
+    recordTimerRef.current = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - recordStartMsRef.current) / 1000);
+      setRecordingElapsedSec(elapsed);
+      if (elapsed >= MAX_VOICE_RECORDING_SEC) {
+        stopActionRef.current = "preview";
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {
+            // ignore
+          }
+        }
+        onNotify("Reached maximum 2-minute voice note length. Review and press Send.");
+      }
+    }, 250);
+  };
+
+  const handleStopVoiceRecording = (mode: "preview" | "send") => {
+    const mr = mediaRecorderRef.current;
+    if (!mr || mr.state === "inactive") {
+      cancelVoiceRecording();
+      return;
+    }
+    stopActionRef.current = mode;
+    try {
+      if (typeof mr.requestData === "function") {
+        mr.requestData();
+      }
+      mr.stop();
+    } catch {
+      cancelVoiceRecording();
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeChat || !draft.trim()) return;
+    if (!activeChat) return;
+    if (recordedVoice) {
+      await sendVoiceBlob(recordedVoice.blob, recordedVoice.mimeType, recordedVoice.durationSec);
+      return;
+    }
+    if (!draft.trim()) return;
     requestChatAlertsPermission();
     setSending(true);
     try {
@@ -351,15 +630,18 @@ export function ChatsView({
                         ) : null}
 
                         {msg.messageType === "voice" && (
-                          <div className="msg-voice-chip">
-                            <Mic size={14} />
-                            <span>
-                              Voice note{" "}
-                              {typeof msg.voiceDurationSec === "number" && msg.voiceDurationSec > 0
-                                ? `(${formatDuration(msg.voiceDurationSec)})`
-                                : ""}
-                            </span>
-                          </div>
+                          <VoiceNotePlayer
+                            id={msg.id}
+                            voiceBase64={msg.voiceBase64}
+                            voiceMimeType={msg.voiceMimeType}
+                            durationSec={msg.voiceDurationSec}
+                            activePlayingId={activeVoiceId}
+                            onRequestPlay={setActiveVoiceId}
+                            onPlaybackEnded={(endedId) =>
+                              setActiveVoiceId((prev) => (prev === endedId ? null : prev))
+                            }
+                            onError={onNotify}
+                          />
                         )}
 
                         {hasText && <div className="msg-text">{msg.text}</div>}
@@ -385,16 +667,7 @@ export function ChatsView({
                 <div ref={endRef} />
               </div>
 
-              <form
-                onSubmit={handleSend}
-                style={{
-                  padding: 14,
-                  borderTop: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  gap: 10,
-                  alignItems: "center"
-                }}
-              >
+              <form onSubmit={handleSend} className="chat-composer">
                 <input
                   ref={photoInputRef}
                   type="file"
@@ -402,31 +675,129 @@ export function ChatsView({
                   style={{ display: "none" }}
                   onChange={handlePickPhoto}
                 />
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={sending}
-                  onClick={() => photoInputRef.current?.click()}
-                  title="Send photo"
-                  aria-label="Send photo"
-                >
-                  <ImageIcon size={17} />
-                </button>
-                <input
-                  className="input"
-                  placeholder="Write a message..."
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  maxLength={2000}
-                />
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={sending || !draft.trim()}
-                >
-                  <Send size={16} />
-                  Send
-                </button>
+
+                {isRecordingVoice ? (
+                  <div className="voice-recording-bar" role="status" aria-live="polite">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={cancelVoiceRecording}
+                      disabled={sending}
+                      aria-label="Discard voice recording"
+                      title="Discard recording"
+                    >
+                      <Trash2 size={15} />
+                      Cancel
+                    </button>
+
+                    <div className="voice-recording-status">
+                      <span className="voice-rec-dot" aria-hidden="true" />
+                      <span>
+                        Recording {formatDuration(recordingElapsedSec)} /{" "}
+                        {formatDuration(MAX_VOICE_RECORDING_SEC)}
+                      </span>
+                    </div>
+
+                    <div className="voice-recording-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => handleStopVoiceRecording("preview")}
+                        disabled={sending}
+                        aria-label="Stop and preview voice note"
+                        title="Stop and preview"
+                      >
+                        <Square size={14} />
+                        Stop
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => handleStopVoiceRecording("send")}
+                        disabled={sending}
+                        aria-label="Send voice note"
+                        title="Send voice note"
+                      >
+                        <Send size={14} />
+                        Send
+                      </button>
+                    </div>
+                  </div>
+                ) : recordedVoice ? (
+                  <div className="voice-draft-bar">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={clearRecordedVoice}
+                      disabled={sending}
+                      aria-label="Discard recorded voice note"
+                      title="Discard voice note"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                    <div className="voice-draft-player-wrap">
+                      <VoiceNotePlayer
+                        id="voice_draft_preview"
+                        objectUrl={recordedVoice.previewUrl}
+                        durationSec={recordedVoice.durationSec}
+                        activePlayingId={activeVoiceId}
+                        onRequestPlay={setActiveVoiceId}
+                        onPlaybackEnded={(endedId) =>
+                          setActiveVoiceId((prev) => (prev === endedId ? null : prev))
+                        }
+                        onError={onNotify}
+                        compact
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={sending}
+                      aria-label="Send recorded voice note"
+                    >
+                      <Send size={16} />
+                      {sending ? "Sending..." : "Send Voice"}
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={sending}
+                      onClick={() => photoInputRef.current?.click()}
+                      title="Send photo"
+                      aria-label="Send photo"
+                    >
+                      <ImageIcon size={17} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={sending}
+                      onClick={() => void handleStartVoiceRecording()}
+                      title="Record voice note"
+                      aria-label="Record voice note"
+                    >
+                      <Mic size={17} />
+                    </button>
+                    <input
+                      className="input"
+                      placeholder="Write a message..."
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      maxLength={2000}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={sending || !draft.trim()}
+                    >
+                      <Send size={16} />
+                      Send
+                    </button>
+                  </>
+                )}
               </form>
             </>
           )}

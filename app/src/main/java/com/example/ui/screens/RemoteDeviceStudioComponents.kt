@@ -674,38 +674,54 @@ private fun RemoteWebRtcVideoSurface(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val renderState = remember { RemoteSurfaceRenderState() }
-    val renderer = remember(eglContext) {
-        SurfaceViewRenderer(context).apply {
-            init(eglContext, null)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            setEnableHardwareScaler(false)
-            setZOrderMediaOverlay(false)
-        }
-    }
-
-    DisposableEffect(renderer, videoTrack) {
-        videoTrack.addSink(renderer)
-        onDispose {
-            runCatching { videoTrack.removeSink(renderer) }
-            runCatching { renderer.clearImage() }
-        }
-    }
-
-    DisposableEffect(renderer) {
-        onDispose {
-            runCatching { renderer.release() }
-        }
-    }
-
-    AndroidView(
-        factory = { renderer },
-        update = { view ->
-            if (renderState.mirror != mirror) {
-                renderState.mirror = mirror
-                view.setMirror(mirror)
+    val trackIdentity = System.identityHashCode(videoTrack)
+    androidx.compose.runtime.key(eglContext, trackIdentity) {
+        val renderState = remember { RemoteSurfaceRenderState() }
+        var isInitialized by remember { mutableStateOf(false) }
+        var isReleased by remember { mutableStateOf(false) }
+        val renderer = remember {
+            SurfaceViewRenderer(context).apply {
+                isInitialized = runCatching {
+                    init(eglContext, null)
+                    setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                    setEnableHardwareScaler(false)
+                    setZOrderMediaOverlay(false)
+                    true
+                }.getOrDefault(false)
             }
-        },
-        modifier = modifier
-    )
+        }
+
+        DisposableEffect(renderer, videoTrack) {
+            var sinkAttached = false
+            val isTrackLive = runCatching {
+                videoTrack.state() == org.webrtc.MediaStreamTrack.State.LIVE
+            }.getOrDefault(false)
+            if (isInitialized && !isReleased && isTrackLive) {
+                sinkAttached = runCatching {
+                    videoTrack.addSink(renderer)
+                    true
+                }.getOrDefault(false)
+            }
+            onDispose {
+                isReleased = true
+                if (sinkAttached) {
+                    runCatching { videoTrack.removeSink(renderer) }
+                }
+                runCatching { renderer.clearImage() }
+                runCatching { renderer.release() }
+            }
+        }
+
+        AndroidView(
+            factory = { renderer },
+            update = { view ->
+                if (!isInitialized || isReleased) return@AndroidView
+                if (renderState.mirror != mirror) {
+                    renderState.mirror = mirror
+                    runCatching { view.setMirror(mirror) }
+                }
+            },
+            modifier = modifier
+        )
+    }
 }

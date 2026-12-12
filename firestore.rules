@@ -333,6 +333,8 @@ service cloud.firestore {
              data.text is string && data.text.size() <= 2000 &&
              (!('imageBase64' in data) || data.imageBase64 == null || (data.imageBase64 is string && data.imageBase64.size() <= 250000)) &&
              (!('voiceDurationSec' in data) || data.voiceDurationSec == null || (data.voiceDurationSec is int && data.voiceDurationSec >= 0 && data.voiceDurationSec <= 600)) &&
+             (!('voiceBase64' in data) || data.voiceBase64 == null || (data.voiceBase64 is string && data.voiceBase64.size() <= 600000)) &&
+             (!('voiceMimeType' in data) || data.voiceMimeType == null || (data.voiceMimeType is string && data.voiceMimeType.size() >= 1 && data.voiceMimeType.size() <= 64 && data.voiceMimeType.matches('^audio/[a-zA-Z0-9.+\\-]+(;.*)?$'))) &&
              isValidBoundedStringList(data.participantIds, 1, 20) &&
              data.isRead is bool &&
              isValidTimestamp(data.createdAt);
@@ -368,7 +370,7 @@ service cloud.firestore {
                          isValidId(chatId) &&
                          isValidId(messageId) &&
                          incoming().keys().hasAll(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'participantIds', 'isRead', 'createdAt']) &&
-                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'imageBase64', 'voiceDurationSec', 'participantIds', 'isRead', 'createdAt']) &&
+                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'imageBase64', 'voiceDurationSec', 'voiceBase64', 'voiceMimeType', 'participantIds', 'isRead', 'createdAt']) &&
                          isValidMessage(incoming()) &&
                          incoming().senderId == request.auth.uid &&
                          incoming().chatId == chatId &&

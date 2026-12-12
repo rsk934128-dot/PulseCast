@@ -1097,6 +1097,8 @@ export async function sendMessage(params: {
   text: string;
   imageBase64?: string | null;
   voiceDurationSec?: number | null;
+  voiceBase64?: string | null;
+  voiceMimeType?: string | null;
 }): Promise<void> {
   const firestore = requireDb();
   const chatRef = doc(firestore, "chats", params.chatId);
@@ -1108,9 +1110,24 @@ export async function sendMessage(params: {
     typeof params.imageBase64 === "string" && params.imageBase64.trim().length > 0
       ? params.imageBase64.trim()
       : null;
+  const safeVoiceBase64 =
+    typeof params.voiceBase64 === "string" && params.voiceBase64.trim().length > 0
+      ? params.voiceBase64.trim()
+      : null;
+  const safeVoiceMimeType = (() => {
+    const base = (params.voiceMimeType || "").split(";")[0].trim().toLowerCase();
+    return /^audio\/[a-z0-9.+-]+$/.test(base) && base.length <= 64 ? base : "audio/webm";
+  })();
+  const safeVoiceDurationSec =
+    typeof params.voiceDurationSec === "number" && Number.isFinite(params.voiceDurationSec)
+      ? Math.max(0, Math.min(600, Math.round(params.voiceDurationSec)))
+      : null;
 
   if (safeImageBase64 && safeImageBase64.length > 250000) {
     throw new Error("Photo is too large to send. Please pick a smaller image.");
+  }
+  if (safeVoiceBase64 && safeVoiceBase64.length > 600000) {
+    throw new Error("Voice note is too large to send. Keep voice notes under 2 minutes.");
   }
 
   const previewText =
@@ -1119,7 +1136,7 @@ export async function sendMessage(params: {
         ? `Photo: ${safeText}`.slice(0, 500)
         : "Shared photo"
       : msgType === "voice"
-        ? `Voice note (${params.voiceDurationSec ?? 0}s)`.slice(0, 500)
+        ? `Voice note (${safeVoiceDurationSec ?? 0}s)`.slice(0, 500)
         : (safeText || "Message").slice(0, 500);
 
   const payload: Record<string, unknown> = {
@@ -1136,8 +1153,12 @@ export async function sendMessage(params: {
   if (safeImageBase64) {
     payload.imageBase64 = safeImageBase64;
   }
-  if (typeof params.voiceDurationSec === "number" && Number.isFinite(params.voiceDurationSec)) {
-    payload.voiceDurationSec = Math.max(0, Math.min(600, Math.round(params.voiceDurationSec)));
+  if (safeVoiceDurationSec !== null) {
+    payload.voiceDurationSec = safeVoiceDurationSec;
+  }
+  if (safeVoiceBase64) {
+    payload.voiceBase64 = safeVoiceBase64;
+    payload.voiceMimeType = safeVoiceMimeType;
   }
 
   const batch = writeBatch(firestore);

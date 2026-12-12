@@ -67,6 +67,7 @@ fun PermissionManager(
     modifier: Modifier = Modifier,
     onAllPermissionsGranted: () -> Unit = {},
     onPermissionResult: (Map<String, Boolean>) -> Unit = {},
+    alwaysRenderContent: Boolean = false,
     deniedContent: (@Composable (PermissionManagerScope) -> Unit)? = null,
     content: @Composable (PermissionManagerScope) -> Unit
 ) {
@@ -126,7 +127,7 @@ fun PermissionManager(
         }
     }
 
-    if (allGranted) {
+    if (alwaysRenderContent || allGranted) {
         content(scope)
     } else if (deniedContent != null) {
         deniedContent(scope)

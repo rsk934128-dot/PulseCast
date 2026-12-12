@@ -339,6 +339,55 @@ test("Chats & messages: participant isolation enforced", async () => {
     bobDb.collection("chats").doc("chat_1").collection("messages")
       .where("participantIds", "array-contains", BOB_UID).get()
   );
+
+  // Alice can send a voice note with bounded audio payload & audio/* MIME type
+  await assertSucceeds(
+    aliceDb.collection("chats").doc("chat_1").collection("messages").doc("msg_voice_1").set({
+      chatId: "chat_1",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      messageType: "voice",
+      text: "",
+      voiceDurationSec: 6,
+      voiceBase64: "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH",
+      voiceMimeType: "audio/webm",
+      participantIds: [ALICE_UID, BOB_UID],
+      isRead: false,
+      createdAt: now,
+    })
+  );
+
+  // Non-audio voiceMimeType or oversized voiceBase64 MUST be rejected
+  await assertFails(
+    aliceDb.collection("chats").doc("chat_1").collection("messages").doc("msg_voice_bad_mime").set({
+      chatId: "chat_1",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      messageType: "voice",
+      text: "",
+      voiceDurationSec: 3,
+      voiceBase64: "AAAA",
+      voiceMimeType: "text/html",
+      participantIds: [ALICE_UID, BOB_UID],
+      isRead: false,
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("chats").doc("chat_1").collection("messages").doc("msg_voice_too_big").set({
+      chatId: "chat_1",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      messageType: "voice",
+      text: "",
+      voiceDurationSec: 120,
+      voiceBase64: "A".repeat(600001),
+      voiceMimeType: "audio/webm",
+      participantIds: [ALICE_UID, BOB_UID],
+      isRead: false,
+      createdAt: now,
+    })
+  );
 });
 
 test("Call sessions: join active room succeeds, terminal ended lock prevents further edits", async () => {

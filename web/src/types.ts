@@ -84,6 +84,8 @@ export interface ChatMessage {
   text: string;
   imageBase64?: string | null;
   voiceDurationSec?: number | null;
+  voiceBase64?: string | null;
+  voiceMimeType?: string | null;
   participantIds: string[];
   isRead: boolean;
   createdAt?: Timestamp | null;
