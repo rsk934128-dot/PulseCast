@@ -22,6 +22,7 @@ import {
   observeIsAdminDoc,
   observeMyDevice,
   observeMyVideos,
+  observePublicAppConfig,
   observePublicVideos,
   observeRemoteSessionsForTarget,
   observeUserAccount,
@@ -45,6 +46,7 @@ import type {
   CallSession,
   ChatThread,
   CreatorProfile,
+  PublicAppConfig,
   PublishedVideo,
   RegisteredDevice,
   RemoteDeviceSession,
@@ -101,6 +103,7 @@ export function App() {
   const [adminUsers, setAdminUsers] = useState<UserAccount[]>([]);
   const [adminsList, setAdminsList] = useState<AdminRecord[]>([]);
   const [myDevice, setMyDevice] = useState<RegisteredDevice | null>(null);
+  const [publicAppConfig, setPublicAppConfig] = useState<PublicAppConfig | null>(null);
   const [targetRemoteSessions, setTargetRemoteSessions] = useState<RemoteDeviceSession[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<PublishedVideo | null>(null);
   const [showUploadModal, setShowUploadModal] = useState(false);
@@ -234,6 +237,7 @@ export function App() {
       ),
       observeCallSessions(user.uid, setCallSessions, (e) => notify(e.message)),
       observeMyDevice(currentDeviceId, setMyDevice),
+      observePublicAppConfig(setPublicAppConfig),
       observeRemoteSessionsForTarget(user.uid, currentDeviceId, setTargetRemoteSessions),
       observeIsAdminDoc(user.uid, setHasAdminDoc)
     ];
@@ -815,6 +819,7 @@ export function App() {
               sessions={callSessions}
               creators={creators}
               activeCall={activeCall}
+              publicAppConfig={publicAppConfig}
               onActiveCallChange={handleActiveCallChange}
               onStartCall={handleStartCall}
               onAnswerCall={handleAnswerCall}
@@ -880,6 +885,7 @@ export function App() {
                 devices={adminDevices}
                 users={adminUsers}
                 admins={adminsList}
+                publicAppConfig={publicAppConfig}
                 onNotify={notify}
               />
             </Suspense>
@@ -966,6 +972,7 @@ export function App() {
         <TargetRemoteConsentModal
           session={activeOrPendingRemoteSession}
           userId={user.uid}
+          publicAppConfig={publicAppConfig}
           onNotify={notify}
         />
       )}

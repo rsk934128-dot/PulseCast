@@ -14,6 +14,7 @@ import {
   Phone,
   PhoneOff,
   Radio,
+  RefreshCw,
   Scan,
   Square,
   Users,
@@ -32,7 +33,8 @@ import {
 import { formatDuration } from "../mediaUtils";
 import { callAudio, logAudioIssue, type AudioUiState } from "../callAudio";
 import { useUser } from "../hooks/useUser";
-import type { CallSession, CallSignal, CreatorProfile } from "../types";
+import { buildIceConfiguration } from "../webrtcConfig";
+import type { CallSession, CallSignal, CreatorProfile, PublicAppConfig } from "../types";
 import { UserAvatar } from "./UserAvatar";
 
 type RtcConnectionStatus = "waiting" | "connecting" | "connected" | "reconnecting";
@@ -125,18 +127,13 @@ function drawVideoCover(
   ctx.drawImage(video, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun2.l.google.com:19302" }
-];
-
 interface CallsViewProps {
   uid: string;
   userName: string;
   sessions: CallSession[];
   creators: CreatorProfile[];
   activeCall: CallSession | null;
+  publicAppConfig?: PublicAppConfig | null;
   onActiveCallChange: (call: CallSession | null) => void;
   onStartCall: (callType: "audio" | "video" | "group", targetCreator?: CreatorProfile | null) => Promise<void>;
   onAnswerCall: (session: CallSession) => Promise<void>;
@@ -151,6 +148,7 @@ export function CallsView({
   sessions,
   creators,
   activeCall,
+  publicAppConfig,
   onActiveCallChange,
   onStartCall,
   onAnswerCall,
@@ -182,6 +180,9 @@ export function CallsView({
   const [completedRecording, setCompletedRecording] = useState<CallRecordingResult | null>(null);
   const [videoFitMode, setVideoFitMode] = useState<"contain" | "cover">("contain");
   const [isCallFullscreen, setIsCallFullscreen] = useState(false);
+  const [crossNetworkStalled, setCrossNetworkStalled] = useState(false);
+
+  const iceConfig = useMemo(() => buildIceConfiguration(publicAppConfig), [publicAppConfig]);
 
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -194,8 +195,12 @@ export function CallsView({
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const offeredPeersRef = useRef<Set<string>>(new Set());
+  const offerInFlightPeersRef = useRef<Set<string>>(new Set());
   const pendingOfferPeersRef = useRef<Set<string>>(new Set());
   const processedSignalIdsRef = useRef<Set<string>>(new Set());
+  const iceRestartCountsRef = useRef<Map<string, number>>(new Map());
+  const lastIceRestartAtRef = useRef<Map<string, number>>(new Map());
+  const disconnectedTimersRef = useRef<Map<string, number>>(new Map());
   const signalChainRef = useRef<Promise<void>>(Promise.resolve());
   const recordingSessionRef = useRef<ActiveRecordingSession | null>(null);
   const completedRecordingUrlRef = useRef<string | null>(null);
@@ -302,6 +307,8 @@ export function CallsView({
   const cleanupWebRtc = () => {
     stopActiveRecording(true);
 
+    disconnectedTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    disconnectedTimersRef.current.clear();
     peerConnectionsRef.current.forEach((pc) => {
       try {
         pc.onicecandidate = null;
@@ -317,8 +324,11 @@ export function CallsView({
     peerConnectionsRef.current.clear();
     pendingCandidatesRef.current.clear();
     offeredPeersRef.current.clear();
+    offerInFlightPeersRef.current.clear();
     pendingOfferPeersRef.current.clear();
     processedSignalIdsRef.current.clear();
+    iceRestartCountsRef.current.clear();
+    lastIceRestartAtRef.current.clear();
     signalChainRef.current = Promise.resolve();
 
     if (localStreamRef.current) {
@@ -344,6 +354,7 @@ export function CallsView({
     setHasRemoteVideo(false);
     setAudioPlaybackBlocked(false);
     setMediaSettledCallId(null);
+    setCrossNetworkStalled(false);
     setRtcStatus("waiting");
   };
 
@@ -749,16 +760,19 @@ export function CallsView({
   const sendOfferWithQueue = async (
     peerId: string,
     pc: RTCPeerConnection,
-    callRoomCode: string
+    callRoomCode: string,
+    options?: { iceRestart?: boolean }
   ) => {
-    if (pc.signalingState !== "stable") {
+    if (pc.signalingState !== "stable" || offerInFlightPeersRef.current.has(peerId)) {
       pendingOfferPeersRef.current.add(peerId);
       return;
     }
+    offerInFlightPeersRef.current.add(peerId);
     try {
       const offer = await pc.createOffer({
         offerToReceiveAudio: true,
-        offerToReceiveVideo: true
+        offerToReceiveVideo: true,
+        ...(options?.iceRestart ? { iceRestart: true } : {})
       });
       if (pc.signalingState !== "stable") {
         pendingOfferPeersRef.current.add(peerId);
@@ -774,7 +788,37 @@ export function CallsView({
       });
     } catch {
       pendingOfferPeersRef.current.add(peerId);
+    } finally {
+      offerInFlightPeersRef.current.delete(peerId);
     }
+  };
+
+  const attemptIceRestart = (
+    peerId: string,
+    pc: RTCPeerConnection,
+    callRoomCode: string,
+    force = false
+  ) => {
+    if (pc.signalingState === "closed") return;
+    const now = Date.now();
+    const lastAt = lastIceRestartAtRef.current.get(peerId) || 0;
+    const count = iceRestartCountsRef.current.get(peerId) || 0;
+    if (!force && (count >= 3 || now - lastAt < 4000)) return;
+    lastIceRestartAtRef.current.set(peerId, now);
+    iceRestartCountsRef.current.set(peerId, count + 1);
+    setRtcStatus("reconnecting");
+    void sendOfferWithQueue(peerId, pc, callRoomCode, { iceRestart: true });
+  };
+
+  const handleReconnectCall = () => {
+    const callRoomCode = activeCallRef.current?.roomCode;
+    if (!callRoomCode) return;
+    peerConnectionsRef.current.forEach((pc, peerId) => {
+      iceRestartCountsRef.current.set(peerId, 0);
+      lastIceRestartAtRef.current.set(peerId, 0);
+      attemptIceRestart(peerId, pc, callRoomCode, true);
+    });
+    onNotify("Refreshing cross-network audio & video connection...");
   };
 
   const getOrCreatePeerConnection = (
@@ -786,7 +830,7 @@ export function CallsView({
     if (existing) return existing;
     if (typeof RTCPeerConnection === "undefined") return null;
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection(iceConfig.rtcConfig);
     const stream = localStreamRef.current;
     const screenVideoTrack = screenStreamRef.current
       ?.getVideoTracks()
@@ -822,7 +866,7 @@ export function CallsView({
     }
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate || !event.candidate.candidate) return;
       sendCallSignal({
         callId: callRoomCode,
         senderId: uid,
@@ -842,16 +886,46 @@ export function CallsView({
         iceState === "completed" ||
         connState === "connected"
       ) {
+        const pendingTimer = disconnectedTimersRef.current.get(peerId);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          disconnectedTimersRef.current.delete(peerId);
+        }
+        iceRestartCountsRef.current.set(peerId, 0);
         setRtcStatus("connected");
       } else if (iceState === "checking" || connState === "connecting") {
+        const pendingTimer = disconnectedTimersRef.current.get(peerId);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          disconnectedTimersRef.current.delete(peerId);
+        }
         setRtcStatus("connecting");
-      } else if (
-        iceState === "disconnected" ||
-        iceState === "failed" ||
-        connState === "disconnected" ||
-        connState === "failed"
-      ) {
+      } else if (iceState === "failed" || connState === "failed") {
+        const pendingTimer = disconnectedTimersRef.current.get(peerId);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          disconnectedTimersRef.current.delete(peerId);
+        }
         setRtcStatus("reconnecting");
+        const room = activeCallRef.current?.roomCode || callRoomCode;
+        attemptIceRestart(peerId, pc, room, false);
+      } else if (iceState === "disconnected" || connState === "disconnected") {
+        setRtcStatus("reconnecting");
+        if (!disconnectedTimersRef.current.has(peerId)) {
+          const timerId = window.setTimeout(() => {
+            disconnectedTimersRef.current.delete(peerId);
+            if (
+              pc.iceConnectionState === "disconnected" ||
+              pc.iceConnectionState === "failed" ||
+              pc.connectionState === "disconnected" ||
+              pc.connectionState === "failed"
+            ) {
+              const room = activeCallRef.current?.roomCode || callRoomCode;
+              attemptIceRestart(peerId, pc, room, false);
+            }
+          }, 5000);
+          disconnectedTimersRef.current.set(peerId, timerId);
+        }
       }
     };
 
@@ -941,29 +1015,14 @@ export function CallsView({
       return;
     }
 
-    remotePeers.forEach(async (peerId) => {
+    remotePeers.forEach((peerId) => {
       const pc = getOrCreatePeerConnection(peerId, activeCall.roomCode, activeCall.callType);
       if (!pc) return;
       // Match Android deterministic offerer rule: uid < peerId initiates offer
       if (uid < peerId && !offeredPeersRef.current.has(peerId)) {
         offeredPeersRef.current.add(peerId);
         setRtcStatus("connecting");
-        try {
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: true
-          });
-          await pc.setLocalDescription(offer);
-          await sendCallSignal({
-            callId: activeCall.roomCode,
-            senderId: uid,
-            recipientId: peerId,
-            type: "offer",
-            sdp: offer.sdp || ""
-          });
-        } catch {
-          offeredPeersRef.current.delete(peerId);
-        }
+        void sendOfferWithQueue(peerId, pc, activeCall.roomCode);
       }
     });
   }, [
@@ -975,6 +1034,18 @@ export function CallsView({
     mediaSettledCallId,
     uid
   ]);
+
+  useEffect(() => {
+    if (
+      activeCall?.status === "active" &&
+      (rtcStatus === "connecting" || rtcStatus === "reconnecting")
+    ) {
+      const t = window.setTimeout(() => setCrossNetworkStalled(true), 7000);
+      return () => window.clearTimeout(t);
+    }
+    setCrossNetworkStalled(false);
+    return undefined;
+  }, [activeCall?.id, activeCall?.status, rtcStatus]);
 
   // Process incoming WebRTC signals sequentially after local media setup settles
   useEffect(() => {
@@ -1953,6 +2024,39 @@ export function CallsView({
               >
                 <Volume2 size={14} />
                 {activatingAudio ? "Activating Audio..." : "Tap to Activate Audio"}
+              </button>
+            </div>
+          )}
+
+          {crossNetworkStalled && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: 12,
+                borderRadius: 12,
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                color: "#fde68a",
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                fontSize: "0.85rem"
+              }}
+            >
+              <span>
+                {iceConfig.hasTurnRelay
+                  ? "Cross-network connection is taking longer than expected. Tap Reconnect Call to refresh ICE relay."
+                  : "Cross-network connection is blocked by NAT/mobile data without a TURN relay. Configure a TURN server in Admin → Network & TURN, then reconnect."}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleReconnectCall}
+              >
+                <RefreshCw size={14} />
+                Reconnect Call
               </button>
             </div>
           )}

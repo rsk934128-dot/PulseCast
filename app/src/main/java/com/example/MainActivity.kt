@@ -286,6 +286,8 @@ private fun PulseCastMainShell(
     val pendingOpenChatId by CallActionBus.pendingOpenChatId.collectAsStateWithLifecycle()
     val incomingOrActiveRemoteSession by viewModel.incomingOrActiveRemoteSession.collectAsStateWithLifecycle()
     val targetRemoteSignals by viewModel.targetRemoteSignals.collectAsStateWithLifecycle()
+    val publicAppConfig by viewModel.publicAppConfig.collectAsStateWithLifecycle()
+    val turnConfig = remember(publicAppConfig) { publicAppConfig?.toTurnRelayConfig() }
 
     val creatorsById = remember(creatorsState, callParticipantProfiles) {
         buildMap {
@@ -643,7 +645,8 @@ private fun PulseCastMainShell(
                     modifier = Modifier.fillMaxSize(),
                     peerPhotoUrl = peerCreator?.photoUrl,
                     peerAvatarBase64 = peerCreator?.avatarBase64,
-                    peerFallbackName = peerCreator?.displayName
+                    peerFallbackName = peerCreator?.displayName,
+                    turnConfig = turnConfig
                 )
                 SnackbarHost(
                     hostState = snackbarHostState,
@@ -747,7 +750,8 @@ private fun PulseCastMainShell(
                             candidate = candidate
                         )
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize(),
+                    turnConfig = turnConfig
                 )
             }
         }

@@ -175,3 +175,13 @@ export interface RemoteDeviceSignal {
   createdAt?: Timestamp | null;
 }
 
+export interface PublicAppConfig {
+  id: string;
+  webBaseUrl: string;
+  turnUrls?: string[];
+  turnUsername?: string | null;
+  turnCredential?: string | null;
+  updatedBy?: string;
+  updatedAt?: Timestamp | null;
+}
+

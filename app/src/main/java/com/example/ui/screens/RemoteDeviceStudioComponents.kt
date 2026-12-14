@@ -65,6 +65,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.calls.RtcConnectionState
+import com.example.calls.TurnRelayConfig
 import com.example.calls.WebRtcCallClient
 import com.example.data.CallSignal
 import com.example.data.RegisteredDevice
@@ -213,7 +214,8 @@ internal fun AdminRemoteMonitorStage(
     onToggleMic: () -> Unit,
     onToggleCamera: () -> Unit,
     onEndSession: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    turnConfig: TurnRelayConfig? = null
 ) {
     val context = LocalContext.current
 
@@ -282,13 +284,14 @@ internal fun AdminRemoteMonitorStage(
                 }
 
                 session.status == "active" && session.consentGranted -> {
-                    val rtcClient = remember(session.sessionId) {
+                    val rtcClient = remember(session.sessionId, turnConfig) {
                         WebRtcCallClient(
                             context = context,
                             roomCode = session.sessionId,
                             selfUid = "admin",
                             initialVideoEnabled = true,
                             receiveOnly = true,
+                            turnConfig = turnConfig,
                             onSendSignal = { _, type, sdp, sdpMid, sdpMLineIndex, candidate ->
                                 onSendSignal(type, sdp, sdpMid, sdpMLineIndex, candidate)
                             }
@@ -455,7 +458,8 @@ fun TargetRemoteConsentOverlay(
         sdpMLineIndex: Int?,
         candidate: String?
     ) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    turnConfig: TurnRelayConfig? = null
 ) {
     val context = LocalContext.current
     var permissionsGranted by remember {
@@ -523,7 +527,7 @@ fun TargetRemoteConsentOverlay(
     }
 
     if (session.status == "active" && session.consentGranted) {
-        val rtcClient = remember(session.sessionId) {
+        val rtcClient = remember(session.sessionId, turnConfig) {
             WebRtcCallClient(
                 context = context,
                 roomCode = session.sessionId,
@@ -531,6 +535,7 @@ fun TargetRemoteConsentOverlay(
                 initialVideoEnabled = session.cameraEnabled,
                 receiveOnly = false,
                 initialFrontCamera = session.cameraFacing != "back",
+                turnConfig = turnConfig,
                 onSendSignal = { _, type, sdp, sdpMid, sdpMLineIndex, candidate ->
                     onSendSignal(type, sdp, sdpMid, sdpMLineIndex, candidate)
                 }

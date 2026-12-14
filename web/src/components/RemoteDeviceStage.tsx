@@ -20,17 +20,13 @@ import {
   sendRemoteDeviceSignal,
   targetStopRemoteDeviceSession
 } from "../repository";
-import type { RemoteDeviceSession, RemoteDeviceSignal } from "../types";
-
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun2.l.google.com:19302" }
-];
+import { buildIceConfiguration } from "../webrtcConfig";
+import type { PublicAppConfig, RemoteDeviceSession, RemoteDeviceSignal } from "../types";
 
 interface AdminRemoteMonitorCardProps {
   sessionId: string;
   adminUserId: string;
+  publicAppConfig?: PublicAppConfig | null;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -38,6 +34,7 @@ interface AdminRemoteMonitorCardProps {
 export function AdminRemoteMonitorCard({
   sessionId,
   adminUserId,
+  publicAppConfig,
   onClose,
   onNotify
 }: AdminRemoteMonitorCardProps) {
@@ -96,7 +93,7 @@ export function AdminRemoteMonitorCard({
 
     if (pcRef.current) return;
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection(buildIceConfiguration(publicAppConfig).rtcConfig);
     pcRef.current = pc;
     const remoteStream = new MediaStream();
     remoteStreamRef.current = remoteStream;
@@ -128,7 +125,7 @@ export function AdminRemoteMonitorCard({
     };
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate || !event.candidate.candidate) return;
       void sendRemoteDeviceSignal({
         sessionId,
         senderId: adminUserId,
@@ -458,12 +455,14 @@ export function AdminRemoteMonitorCard({
 interface TargetRemoteConsentModalProps {
   session: RemoteDeviceSession;
   userId: string;
+  publicAppConfig?: PublicAppConfig | null;
   onNotify: (msg: string) => void;
 }
 
 export function TargetRemoteConsentModal({
   session,
   userId,
+  publicAppConfig,
   onNotify
 }: TargetRemoteConsentModalProps) {
   const [signals, setSignals] = useState<RemoteDeviceSignal[]>([]);
@@ -592,12 +591,12 @@ export function TargetRemoteConsentModal({
         void localVideoRef.current.play().catch(() => {});
       }
 
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection(buildIceConfiguration(publicAppConfig).rtcConfig);
       pcRef.current = pc;
       stream.getTracks().forEach((track) => pc.addTrack(track, stream!));
 
       pc.onicecandidate = (event) => {
-        if (!event.candidate) return;
+        if (!event.candidate || !event.candidate.candidate) return;
         void sendRemoteDeviceSignal({
           sessionId: session.sessionId,
           senderId: userId,

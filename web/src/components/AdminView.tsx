@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Eye,
   EyeOff,
   Film,
+  Globe,
   MonitorSmartphone,
   PhoneOff,
   Search,
@@ -29,6 +30,7 @@ import {
   adminGrantRole,
   adminRequestRemoteDeviceSession,
   adminRevokeRole,
+  adminSavePublicAppConfig,
   adminUpdateCreatorModeration,
   adminUpdateVideoVisibility,
   deleteVideo,
@@ -36,17 +38,19 @@ import {
   resolveIsDeviceOnline
 } from "../repository";
 import { formatDuration, toThumbnailDataUrl } from "../mediaUtils";
+import { buildIceConfiguration, isRelayUrl, parseTurnUrlsInput } from "../webrtcConfig";
 import { AdminRemoteMonitorCard } from "./RemoteDeviceStage";
 import type {
   AdminRecord,
   CallSession,
   CreatorProfile,
+  PublicAppConfig,
   PublishedVideo,
   RegisteredDevice,
   UserAccount
 } from "../types";
 
-type AdminSection = "videos" | "creators" | "calls" | "devices" | "access";
+type AdminSection = "videos" | "creators" | "calls" | "devices" | "network" | "access";
 
 interface DailyActivityPoint {
   dateKey: string;
@@ -158,6 +162,7 @@ interface AdminViewProps {
   devices: RegisteredDevice[];
   users: UserAccount[];
   admins: AdminRecord[];
+  publicAppConfig?: PublicAppConfig | null;
   onNotify: (msg: string) => void;
 }
 
@@ -172,18 +177,41 @@ export function AdminView({
   devices,
   users,
   admins,
+  publicAppConfig,
   onNotify
 }: AdminViewProps) {
   const [section, setSection] = useState<AdminSection>("videos");
   const [search, setSearch] = useState("");
   const [activeRemoteSessionId, setActiveRemoteSessionId] = useState<string | null>(null);
   const [connectingDeviceId, setConnectingDeviceId] = useState<string | null>(null);
+  const [turnUrlsInput, setTurnUrlsInput] = useState(
+    () => (publicAppConfig?.turnUrls || []).join("\n")
+  );
+  const [turnUsernameInput, setTurnUsernameInput] = useState(
+    () => publicAppConfig?.turnUsername || ""
+  );
+  const [turnCredentialInput, setTurnCredentialInput] = useState(
+    () => publicAppConfig?.turnCredential || ""
+  );
+  const [savingTurn, setSavingTurn] = useState(false);
   const [showGrantModal, setShowGrantModal] = useState(false);
   const [grantUid, setGrantUid] = useState("");
   const [grantName, setGrantName] = useState("");
   const [grantEmail, setGrantEmail] = useState("");
   const [grantRole, setGrantRole] = useState<"moderator" | "super_admin">("moderator");
   const [granting, setGranting] = useState(false);
+
+  useEffect(() => {
+    setTurnUrlsInput((publicAppConfig?.turnUrls || []).join("\n"));
+    setTurnUsernameInput(publicAppConfig?.turnUsername || "");
+    setTurnCredentialInput(publicAppConfig?.turnCredential || "");
+  }, [
+    publicAppConfig?.turnUrls?.join(","),
+    publicAppConfig?.turnUsername,
+    publicAppConfig?.turnCredential
+  ]);
+
+  const iceSummary = useMemo(() => buildIceConfiguration(publicAppConfig), [publicAppConfig]);
 
   const q = search.trim().toLowerCase();
   const activeCallCount = calls.filter((c) => c.status !== "ended").length;
@@ -463,6 +491,13 @@ export function AdminView({
           </button>
           <button
             type="button"
+            className={`chip ${section === "network" ? "active" : ""}`}
+            onClick={() => setSection("network")}
+          >
+            Network &amp; TURN
+          </button>
+          <button
+            type="button"
             className={`chip ${section === "access" ? "active" : ""}`}
             onClick={() => setSection("access")}
           >
@@ -714,6 +749,7 @@ export function AdminView({
             <AdminRemoteMonitorCard
               sessionId={activeRemoteSessionId}
               adminUserId={currentUserId}
+              publicAppConfig={publicAppConfig}
               onClose={() => setActiveRemoteSessionId(null)}
               onNotify={onNotify}
             />
@@ -801,6 +837,121 @@ export function AdminView({
             </div>
           )}
         </div>
+      )}
+
+      {section === "network" && (
+        <section className="card" style={{ maxWidth: 680 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 10 }}>
+            <h3 style={{ display: "flex", alignItems: "center", gap: 8, margin: 0 }}>
+              <Globe size={19} style={{ color: "var(--accent-cyan)" }} />
+              Cross-Network WebRTC TURN Relay
+            </h3>
+            <span className={`badge ${iceSummary.hasTurnRelay ? "green" : "amber"}`}>
+              {iceSummary.hasTurnRelay ? "TURN Relay Active" : "STUN Only"}
+            </span>
+          </div>
+          <p style={{ color: "var(--text-secondary)", fontSize: "0.88rem", lineHeight: 1.55, marginBottom: 16 }}>
+            Audio &amp; video calls across separate networks (4G/5G mobile data ↔ Wi-Fi or symmetric NAT) require a TURN/TURNS relay server to pass media packets when direct peer-to-peer UDP is blocked. Saving here updates both Web and Android immediately.
+          </p>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const parsedUrls = parseTurnUrlsInput(turnUrlsInput);
+              if (turnUrlsInput.trim() && parsedUrls.length === 0) {
+                onNotify("Enter valid turn:, turns:, or stun: server URLs.");
+                return;
+              }
+              setSavingTurn(true);
+              try {
+                await adminSavePublicAppConfig({
+                  webBaseUrl:
+                    publicAppConfig?.webBaseUrl ||
+                    (typeof window !== "undefined" && window.location.origin.startsWith("https://")
+                      ? window.location.origin
+                      : "https://callsync-ten.vercel.app"),
+                  turnUrls: parsedUrls,
+                  turnUsername: turnUsernameInput,
+                  turnCredential: turnCredentialInput,
+                  updatedBy: currentUserId
+                });
+                onNotify(
+                  parsedUrls.some(isRelayUrl)
+                    ? "Cross-network TURN relay saved for Android & Web."
+                    : "Network ICE configuration updated."
+                );
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : "Failed to save TURN configuration.");
+              } finally {
+                setSavingTurn(false);
+              }
+            }}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            <div>
+              <label className="field-label">TURN / TURNS Server URLs (comma or newline separated)</label>
+              <textarea
+                className="input"
+                rows={3}
+                value={turnUrlsInput}
+                onChange={(e) => setTurnUrlsInput(e.target.value)}
+                placeholder={"turn:global.relay.metered.ca:80?transport=tcp\nturns:global.relay.metered.ca:443?transport=tcp"}
+              />
+            </div>
+            <div>
+              <label className="field-label">TURN Username</label>
+              <input
+                className="input"
+                value={turnUsernameInput}
+                onChange={(e) => setTurnUsernameInput(e.target.value)}
+                placeholder="Relay username"
+              />
+            </div>
+            <div>
+              <label className="field-label">TURN Credential / Password</label>
+              <input
+                type="password"
+                className="input"
+                value={turnCredentialInput}
+                onChange={(e) => setTurnCredentialInput(e.target.value)}
+                placeholder="Relay credential"
+              />
+            </div>
+            <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+              <button type="submit" className="btn btn-primary" disabled={savingTurn}>
+                {savingTurn ? "Saving..." : "Save Relay Config"}
+              </button>
+              {(turnUrlsInput.trim() || iceSummary.hasTurnRelay) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={savingTurn}
+                  onClick={async () => {
+                    setSavingTurn(true);
+                    try {
+                      await adminSavePublicAppConfig({
+                        webBaseUrl: publicAppConfig?.webBaseUrl || "https://callsync-ten.vercel.app",
+                        turnUrls: [],
+                        turnUsername: "",
+                        turnCredential: "",
+                        updatedBy: currentUserId
+                      });
+                      setTurnUrlsInput("");
+                      setTurnUsernameInput("");
+                      setTurnCredentialInput("");
+                      onNotify("Cleared custom TURN relay servers.");
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : "Failed to clear TURN config.");
+                    } finally {
+                      setSavingTurn(false);
+                    }
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </form>
+        </section>
       )}
 
       {section === "access" && (

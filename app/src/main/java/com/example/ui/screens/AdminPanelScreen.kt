@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AdminRecord
 import com.example.data.CallSession
 import com.example.data.CreatorProfile
+import com.example.data.PublicAppConfig
 import com.example.data.PublishedVideo
 import com.example.data.RegisteredDevice
 import com.example.data.RemoteDeviceSession
@@ -59,6 +60,7 @@ enum class AdminSection(val label: String, val tag: String) {
     CREATORS("Creators", "admin_tab_creators"),
     CALLS("Calls", "admin_tab_calls"),
     DEVICES("Devices", "admin_tab_devices"),
+    NETWORK("Network & TURN", "admin_tab_network"),
     ACCESS("Users & Admins", "admin_tab_access")
 }
 
@@ -76,6 +78,7 @@ fun AdminPanelScreen(
     val currentDeviceId by viewModel.currentDeviceId.collectAsStateWithLifecycle()
     val activeRemoteSession by viewModel.activeAdminRemoteSession.collectAsStateWithLifecycle()
     val remoteSignals by viewModel.adminRemoteSignals.collectAsStateWithLifecycle()
+    val publicAppConfig by viewModel.publicAppConfig.collectAsStateWithLifecycle()
 
     AdminPanelContent(
         currentUserId = viewModel.currentUserId,
@@ -113,6 +116,8 @@ fun AdminPanelScreen(
                 candidate = candidate
             )
         },
+        publicAppConfig = publicAppConfig,
+        onSaveTurnConfig = viewModel::adminSaveTurnRelayConfig,
         modifier = modifier
     )
 }
@@ -151,7 +156,9 @@ fun AdminPanelContent(
         sdpMid: String?,
         sdpMLineIndex: Int?,
         candidate: String?
-    ) -> Unit = { _, _, _, _, _, _ -> }
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    publicAppConfig: PublicAppConfig? = null,
+    onSaveTurnConfig: (turnUrlsRaw: String, turnUsername: String, turnCredential: String) -> Unit = { _, _, _ -> }
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(AdminSection.VIDEOS) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -361,7 +368,8 @@ fun AdminPanelContent(
                                     onSwitchCamera = { onSwitchRemoteCamera(liveRemote) },
                                     onToggleMic = { onToggleRemoteMic(liveRemote) },
                                     onToggleCamera = { onToggleRemoteCamera(liveRemote) },
-                                    onEndSession = { onEndRemoteSession(liveRemote) }
+                                    onEndSession = { onEndRemoteSession(liveRemote) },
+                                    turnConfig = publicAppConfig?.toTurnRelayConfig()
                                 )
                             }
                         }
@@ -386,6 +394,15 @@ fun AdminPanelContent(
                                 }
                             }
                         }
+                    }
+                }
+
+                AdminSection.NETWORK -> {
+                    item(key = "admin_turn_relay_section") {
+                        AdminTurnRelayCard(
+                            publicAppConfig = publicAppConfig,
+                            onSaveTurnConfig = onSaveTurnConfig
+                        )
                     }
                 }
 

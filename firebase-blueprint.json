@@ -190,10 +190,13 @@
     },
     "PublicAppConfig": {
       "title": "PublicAppConfig",
-      "description": "Shared public web domain configuration used for universal share links.",
+      "description": "Shared public web domain and WebRTC TURN relay configuration.",
       "type": "object",
       "properties": {
         "webBaseUrl": { "type": "string" },
+        "turnUrls": { "type": "array", "description": "Optional TURN/TURNS relay URLs for cross-network WebRTC calls" },
+        "turnUsername": { "type": "string" },
+        "turnCredential": { "type": "string" },
         "updatedBy": { "type": "string" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

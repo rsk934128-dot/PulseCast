@@ -1720,6 +1720,54 @@ class PulseCastRepository(
             throw e
         }
     }
+
+    fun observePublicAppConfig(): Flow<PublicAppConfig?> = flow {
+        val docRef = db.collection("app_config").document("public")
+        emitAll(
+            docRef.snapshots().map { snap ->
+                if (!snap.exists()) null
+                else snap.toObject(PublicAppConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+        )
+    }
+
+    suspend fun adminSavePublicAppConfig(
+        webBaseUrl: String,
+        turnUrls: List<String>,
+        turnUsername: String?,
+        turnCredential: String?,
+        updatedBy: String
+    ): Result<Unit> = runCatching {
+        val docRef = db.collection("app_config").document("public")
+        val normalizedBaseUrl = webBaseUrl.trim()
+            .takeIf { it.startsWith("https://") && it.length in 8..256 }
+            ?: "https://callsync-ten.vercel.app"
+        val cleanUrls = turnUrls
+            .map { it.trim() }
+            .filter { com.example.calls.WebRtcIceConfig.isValidIceUrl(it) }
+            .distinct()
+            .take(8)
+        val payload = buildMap<String, Any> {
+            put("webBaseUrl", normalizedBaseUrl)
+            put("turnUrls", cleanUrls)
+            turnUsername?.trim()?.take(256)?.takeIf { it.isNotEmpty() }?.let {
+                put("turnUsername", it)
+            }
+            turnCredential?.trim()?.take(512)?.takeIf { it.isNotEmpty() }?.let {
+                put("turnCredential", it)
+            }
+            put("updatedBy", updatedBy.trim())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+        try {
+            docRef.set(payload).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
 }
 
 

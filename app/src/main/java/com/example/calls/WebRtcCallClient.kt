@@ -17,8 +17,10 @@ import androidx.core.content.ContextCompat
 import com.example.data.CallSignal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,6 +68,7 @@ class WebRtcCallClient(
     private val initialVideoEnabled: Boolean,
     private val receiveOnly: Boolean = false,
     private val initialFrontCamera: Boolean = true,
+    private val turnConfig: TurnRelayConfig? = null,
     private val onSendSignal: suspend (
         recipientId: String,
         type: String,
@@ -114,12 +117,19 @@ class WebRtcCallClient(
     private var screenVideoSource: VideoSource? = null
     private var screenVideoTrack: VideoTrack? = null
 
+    val hasTurnRelay: Boolean
+        get() = WebRtcIceConfig.hasRelayServer(turnConfig)
+
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
-    private val pendingIceCandidates = ConcurrentHashMap<String, MutableList<IceCandidate>>()
+    private val candidateLock = Any()
+    private val pendingIceCandidates = mutableMapOf<String, MutableList<IceCandidate>>()
     private val offeredPeers = ConcurrentHashMap.newKeySet<String>()
     private val offerInFlightPeers = ConcurrentHashMap.newKeySet<String>()
     private val pendingOfferPeers = ConcurrentHashMap.newKeySet<String>()
     private val processedSignalIds = ConcurrentHashMap.newKeySet<String>()
+    private val iceRestartCounts = ConcurrentHashMap<String, Int>()
+    private val lastIceRestartAtMs = ConcurrentHashMap<String, Long>()
+    private val disconnectedRetryJobs = ConcurrentHashMap<String, Job>()
 
     private var audioManager: AudioManager? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -768,22 +778,49 @@ class WebRtcCallClient(
                 }
 
                 "candidate" -> {
-                    val candidateText = signal.candidate ?: continue
+                    val candidateText = signal.candidate?.takeIf { it.isNotBlank() } ?: continue
                     val sdpMid = signal.sdpMid ?: "0"
                     val sdpMLineIndex = signal.sdpMLineIndex ?: 0
                     val ice = IceCandidate(sdpMid, sdpMLineIndex, candidateText)
                     val pc = peerConnections[signal.senderId]
-                    if (pc != null && runCatching { pc.remoteDescription != null }.getOrDefault(false)) {
+                    val addedDirectly = synchronized(candidateLock) {
+                        if (pc != null && runCatching { pc.remoteDescription != null }.getOrDefault(false)) {
+                            true
+                        } else {
+                            pendingIceCandidates.getOrPut(signal.senderId) { mutableListOf() }.add(ice)
+                            false
+                        }
+                    }
+                    if (addedDirectly && pc != null) {
                         runCatching { pc.addIceCandidate(ice) }
-                    } else {
-                        pendingIceCandidates.getOrPut(signal.senderId) { mutableListOf() }.add(ice)
                     }
                 }
             }
         }
     }
 
-    private fun createAndSendOffer(peerId: String, pc: PeerConnection) {
+    fun triggerIceRestart() {
+        if (isDisposed || !isInitialized) return
+        peerConnections.forEach { (peerId, pc) ->
+            iceRestartCounts[peerId] = 0
+            lastIceRestartAtMs[peerId] = 0L
+            attemptIceRestart(peerId, pc, force = true)
+        }
+    }
+
+    private fun attemptIceRestart(peerId: String, pc: PeerConnection, force: Boolean = false) {
+        if (isDisposed) return
+        val now = System.currentTimeMillis()
+        val lastAt = lastIceRestartAtMs[peerId] ?: 0L
+        val count = iceRestartCounts[peerId] ?: 0
+        if (!force && (count >= 3 || now - lastAt < 4_000L)) return
+        lastIceRestartAtMs[peerId] = now
+        iceRestartCounts[peerId] = count + 1
+        _connectionState.value = RtcConnectionState.RECONNECTING
+        createAndSendOffer(peerId, pc, iceRestart = true)
+    }
+
+    private fun createAndSendOffer(peerId: String, pc: PeerConnection, iceRestart: Boolean = false) {
         if (isDisposed) return
         val sigState = runCatching { pc.signalingState() }.getOrNull() ?: return
         if (sigState != PeerConnection.SignalingState.STABLE || !offerInFlightPeers.add(peerId)) {
@@ -793,6 +830,9 @@ class WebRtcCallClient(
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+            if (iceRestart) {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            }
         }
         runCatching {
             pc.createOffer(object : SimpleSdpObserver("createOffer") {
@@ -847,7 +887,9 @@ class WebRtcCallClient(
 
     private fun flushPendingCandidates(peerId: String, pc: PeerConnection) {
         if (isDisposed) return
-        val queued = pendingIceCandidates.remove(peerId) ?: return
+        val queued = synchronized(candidateLock) {
+            pendingIceCandidates.remove(peerId)?.toList().orEmpty()
+        }
         queued.forEach { candidate ->
             if (!isDisposed) {
                 runCatching { pc.addIceCandidate(candidate) }
@@ -859,14 +901,15 @@ class WebRtcCallClient(
         peerConnections[peerId]?.let { return it }
         val factory = peerConnectionFactory ?: return null
 
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer()
-        )
+        val iceServers = WebRtcIceConfig.toPeerConnectionIceServers(turnConfig)
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            iceCandidatePoolSize = 4
         }
 
         val observer = object : PeerConnection.Observer {
@@ -887,19 +930,43 @@ class WebRtcCallClient(
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                 if (isDisposed) return
                 when (newState) {
-                    PeerConnection.IceConnectionState.CHECKING ->
+                    PeerConnection.IceConnectionState.CHECKING -> {
+                        disconnectedRetryJobs.remove(peerId)?.cancel()
                         _connectionState.value = RtcConnectionState.CONNECTING
+                    }
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
+                        disconnectedRetryJobs.remove(peerId)?.cancel()
+                        iceRestartCounts[peerId] = 0
                         _connectionState.value = RtcConnectionState.CONNECTED
                         scope.launch {
                             if (!isDisposed) refreshRemoteVideoTrack()
                         }
                     }
-                    PeerConnection.IceConnectionState.DISCONNECTED ->
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
                         _connectionState.value = RtcConnectionState.RECONNECTING
-                    PeerConnection.IceConnectionState.FAILED ->
+                        disconnectedRetryJobs.remove(peerId)?.cancel()
+                        disconnectedRetryJobs[peerId] = scope.launch {
+                            delay(5_000L)
+                            if (isDisposed) return@launch
+                            val activePc = pcOrNull() ?: return@launch
+                            val currentIce = runCatching { activePc.iceConnectionState() }.getOrNull()
+                            if (currentIce == PeerConnection.IceConnectionState.DISCONNECTED ||
+                                currentIce == PeerConnection.IceConnectionState.FAILED
+                            ) {
+                                attemptIceRestart(peerId, activePc)
+                            }
+                        }
+                    }
+                    PeerConnection.IceConnectionState.FAILED -> {
                         _connectionState.value = RtcConnectionState.RECONNECTING
+                        disconnectedRetryJobs.remove(peerId)?.cancel()
+                        scope.launch {
+                            if (isDisposed) return@launch
+                            val activePc = pcOrNull() ?: return@launch
+                            attemptIceRestart(peerId, activePc)
+                        }
+                    }
                     else -> Unit
                 }
             }
@@ -909,7 +976,8 @@ class WebRtcCallClient(
             override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
 
             override fun onIceCandidate(candidate: IceCandidate?) {
-                if (candidate == null || isDisposed) return
+                val candidateSdp = candidate?.sdp?.takeIf { it.isNotBlank() } ?: return
+                if (isDisposed) return
                 scope.launch {
                     if (isDisposed) return@launch
                     onSendSignal(
@@ -918,7 +986,7 @@ class WebRtcCallClient(
                         null,
                         candidate.sdpMid,
                         candidate.sdpMLineIndex,
-                        candidate.sdp
+                        candidateSdp
                     )
                 }
             }
@@ -1220,16 +1288,22 @@ class WebRtcCallClient(
         releaseScreenResources()
         ScreenShareService.stop(appContext)
 
+        disconnectedRetryJobs.values.forEach { it.cancel() }
+        disconnectedRetryJobs.clear()
         peerConnections.values.forEach { pc ->
             runCatching { pc.close() }
             runCatching { pc.dispose() }
         }
         peerConnections.clear()
-        pendingIceCandidates.clear()
+        synchronized(candidateLock) {
+            pendingIceCandidates.clear()
+        }
         offeredPeers.clear()
         offerInFlightPeers.clear()
         pendingOfferPeers.clear()
         processedSignalIds.clear()
+        iceRestartCounts.clear()
+        lastIceRestartAtMs.clear()
 
         runCatching { cameraVideoTrack?.dispose() }
         cameraVideoTrack = null

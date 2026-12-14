@@ -24,6 +24,7 @@ import type {
   ChatMessage,
   ChatThread,
   CreatorProfile,
+  PublicAppConfig,
   PublishedVideo,
   RegisteredDevice,
   RemoteDeviceSession,
@@ -1855,6 +1856,56 @@ export async function sendRemoteDeviceSignal(params: {
   }
   if (params.candidate != null) payload.candidate = params.candidate.slice(0, 2048);
   await setDoc(signalRef, payload);
+}
+
+export function observePublicAppConfig(
+  onData: (config: PublicAppConfig | null) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(
+    doc(firestore, "app_config", "public"),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData({ id: snap.id, ...snap.data() } as PublicAppConfig);
+    },
+    () => {
+      onData(null);
+    }
+  );
+}
+
+export async function adminSavePublicAppConfig(params: {
+  webBaseUrl: string;
+  turnUrls: string[];
+  turnUsername?: string;
+  turnCredential?: string;
+  updatedBy: string;
+}): Promise<void> {
+  const firestore = requireDb();
+  const baseUrl =
+    params.webBaseUrl.trim().startsWith("https://") &&
+    params.webBaseUrl.trim().length >= 8 &&
+    params.webBaseUrl.trim().length <= 256
+      ? params.webBaseUrl.trim()
+      : "https://callsync-ten.vercel.app";
+  const cleanTurnUrls = params.turnUrls
+    .map((u) => u.trim())
+    .filter((u) => u.length >= 8 && u.length <= 256 && /^(turn|turns|stun):[^\s]+$/.test(u))
+    .slice(0, 8);
+  const payload: Record<string, unknown> = {
+    webBaseUrl: baseUrl,
+    turnUrls: cleanTurnUrls,
+    updatedBy: params.updatedBy.trim(),
+    updatedAt: serverTimestamp()
+  };
+  const username = params.turnUsername?.trim().slice(0, 256);
+  const credential = params.turnCredential?.trim().slice(0, 512);
+  if (username) payload.turnUsername = username;
+  if (credential) payload.turnCredential = credential;
+  await setDoc(doc(firestore, "app_config", "public"), payload);
 }
 
 

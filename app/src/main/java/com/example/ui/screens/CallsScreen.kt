@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VideoCall
 import androidx.compose.material.icons.filled.Videocam
@@ -88,6 +89,7 @@ import com.example.R
 import com.example.calls.BackgroundCallReadinessCard
 import com.example.calls.RtcConnectionState
 import com.example.calls.ScreenShareService
+import com.example.calls.TurnRelayConfig
 import com.example.calls.WebRtcCallClient
 import com.example.data.CallSession
 import com.example.data.CallSignal
@@ -118,6 +120,8 @@ fun CallsScreen(
     val callsState by viewModel.callsState.collectAsStateWithLifecycle()
     val creatorsState by viewModel.creatorsState.collectAsStateWithLifecycle()
     val callParticipantProfiles by viewModel.callParticipantProfiles.collectAsStateWithLifecycle()
+    val publicAppConfig by viewModel.publicAppConfig.collectAsStateWithLifecycle()
+    val turnConfig = remember(publicAppConfig) { publicAppConfig?.toTurnRelayConfig() }
     val creatorsList = remember(creatorsState) {
         (creatorsState as? UiState.Success)?.data.orEmpty()
     }
@@ -245,7 +249,8 @@ fun CallsScreen(
             modifier = modifier,
             peerPhotoUrl = peerCreator?.photoUrl,
             peerAvatarBase64 = peerCreator?.avatarBase64,
-            peerFallbackName = peerCreator?.displayName
+            peerFallbackName = peerCreator?.displayName,
+            turnConfig = turnConfig
         )
     } else {
         LazyColumn(
@@ -698,7 +703,8 @@ internal fun ActiveCallStage(
     modifier: Modifier = Modifier,
     peerPhotoUrl: String? = null,
     peerAvatarBase64: String? = null,
-    peerFallbackName: String? = null
+    peerFallbackName: String? = null,
+    turnConfig: TurnRelayConfig? = null
 ) {
     var isCameraEnabled by remember(session.roomCode) { mutableStateOf(session.callType != "audio") }
     val requiredPermissions = remember(isCameraEnabled) {
@@ -732,7 +738,8 @@ internal fun ActiveCallStage(
             modifier = modifier,
             peerPhotoUrl = peerPhotoUrl,
             peerAvatarBase64 = peerAvatarBase64,
-            peerFallbackName = peerFallbackName
+            peerFallbackName = peerFallbackName,
+            turnConfig = turnConfig
         )
     }
 }
@@ -757,7 +764,8 @@ private fun ActiveCallStageContent(
     modifier: Modifier = Modifier,
     peerPhotoUrl: String? = null,
     peerAvatarBase64: String? = null,
-    peerFallbackName: String? = null
+    peerFallbackName: String? = null,
+    turnConfig: TurnRelayConfig? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -773,12 +781,13 @@ private fun ActiveCallStageContent(
     val hasMicPerm = permScope.hasMicrophone
     val hasAnyMediaPerm = hasMicPerm || (isCameraEnabled && hasCameraPerm)
 
-    val rtcClient = remember(session.roomCode, currentUserId) {
+    val rtcClient = remember(session.roomCode, currentUserId, turnConfig) {
         WebRtcCallClient(
             context = context,
             roomCode = session.roomCode,
             selfUid = currentUserId,
             initialVideoEnabled = session.callType != "audio",
+            turnConfig = turnConfig,
             onSendSignal = onSendSignal
         )
     }
@@ -808,6 +817,18 @@ private fun ActiveCallStageContent(
     val isMediaReady by rtcClient.isMediaReady.collectAsStateWithLifecycle()
     val isScreenSharing by rtcClient.isScreenSharing.collectAsStateWithLifecycle()
     val cameraError by rtcClient.cameraError.collectAsStateWithLifecycle()
+    var showCrossNetworkHint by remember(session.roomCode) { mutableStateOf(false) }
+
+    LaunchedEffect(session.roomCode, session.status, rtcState) {
+        if (session.status == "active" &&
+            (rtcState == RtcConnectionState.CONNECTING || rtcState == RtcConnectionState.RECONNECTING)
+        ) {
+            delay(7_000L)
+            showCrossNetworkHint = true
+        } else {
+            showCrossNetworkHint = false
+        }
+    }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -1078,6 +1099,35 @@ private fun ActiveCallStageContent(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = EmeraldMint
                             )
+                        }
+                    }
+                    if (showCrossNetworkHint) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .width(220.dp)
+                                .testTag("cross_network_hint_box")
+                        ) {
+                            if (!rtcClient.hasTurnRelay) {
+                                Text(
+                                    text = stringResource(R.string.call_cross_network_relay_hint),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFDE68A)
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = { rtcClient.triggerIceRestart() },
+                                modifier = Modifier.testTag("call_retry_network_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.call_retry_network))
+                            }
                         }
                     }
                 }

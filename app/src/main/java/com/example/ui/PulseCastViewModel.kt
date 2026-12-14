@@ -8,12 +8,14 @@ import androidx.lifecycle.viewModelScope
 import com.example.calls.CallActionBus
 import com.example.calls.CallIncomingCoordinator
 import com.example.calls.CallNotificationAction
+import com.example.calls.WebRtcIceConfig
 import com.example.data.AdminRecord
 import com.example.data.CallSession
 import com.example.data.CallSignal
 import com.example.data.ChatMessage
 import com.example.data.ChatThread
 import com.example.data.CreatorProfile
+import com.example.data.PublicAppConfig
 import com.example.data.PublishedVideo
 import com.example.data.PulseCastRepository
 import com.example.data.RegisteredDevice
@@ -147,6 +149,14 @@ class PulseCastViewModel(
         repository.observeUserAccount(currentUserId)
             .catch { error ->
                 unwrapError(error, "Error observing account")
+                emit(null)
+            }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val publicAppConfig: StateFlow<PublicAppConfig?> =
+        repository.observePublicAppConfig()
+            .catch { error ->
+                unwrapError(error, "Error observing public app config")
                 emit(null)
             }
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -1272,6 +1282,43 @@ class PulseCastViewModel(
             ).onFailure {
                 Log.w(TAG, "Remote signal failed ($type): ${it.message}")
             }
+        }
+    }
+
+    fun adminSaveTurnRelayConfig(
+        turnUrlsRaw: String,
+        turnUsername: String,
+        turnCredential: String
+    ) {
+        if (!isAdmin.value) return
+        val parsedUrls = WebRtcIceConfig.parseTurnUrlsInput(turnUrlsRaw)
+        if (turnUrlsRaw.isNotBlank() && parsedUrls.isEmpty()) {
+            _snackbarEvents.tryEmit("Enter valid turn:, turns:, or stun: server URLs.")
+            return
+        }
+        val currentWebUrl = publicAppConfig.value?.webBaseUrl
+            ?.takeIf { it.startsWith("https://") }
+            ?: "https://callsync-ten.vercel.app"
+        viewModelScope.launch {
+            repository.adminSavePublicAppConfig(
+                webBaseUrl = currentWebUrl,
+                turnUrls = parsedUrls,
+                turnUsername = turnUsername,
+                turnCredential = turnCredential,
+                updatedBy = currentUserId
+            )
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (parsedUrls.any { WebRtcIceConfig.isRelayUrl(it) }) {
+                            "Cross-network TURN relay saved for Android & Web"
+                        } else {
+                            "Network ICE configuration updated"
+                        }
+                    )
+                }
+                .onFailure {
+                    _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to save TURN config")
+                }
         }
     }
 

@@ -280,4 +280,22 @@ data class RemoteDeviceSignal(
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
+data class PublicAppConfig(
+    @DocumentId val id: String = "",
+    val webBaseUrl: String = "https://callsync-ten.vercel.app",
+    val turnUrls: List<String> = emptyList(),
+    val turnUsername: String? = null,
+    val turnCredential: String? = null,
+    val updatedBy: String = "",
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun toTurnRelayConfig(): com.example.calls.TurnRelayConfig =
+        com.example.calls.TurnRelayConfig(
+            urls = turnUrls,
+            username = turnUsername.orEmpty(),
+            credential = turnCredential.orEmpty()
+        )
+}
 

@@ -721,6 +721,24 @@ test("Public shared video links & app_config/public RBAC", async () => {
       updatedAt: now,
     })
   );
+  await assertFails(
+    adminDb.collection("app_config").doc("public").set({
+      webBaseUrl: "https://pulsecast.vercel.app",
+      turnUrls: ["http://not-turn.example.com"],
+      updatedBy: SUPER_ADMIN_UID,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("app_config").doc("public").set({
+      webBaseUrl: "https://pulsecast.vercel.app",
+      turnUrls: ["turn:relay.example.com:80?transport=tcp", "turns:relay.example.com:443?transport=tcp"],
+      turnUsername: "relay-user",
+      turnCredential: "relay-secret",
+      updatedBy: SUPER_ADMIN_UID,
+      updatedAt: now,
+    })
+  );
   await assertSucceeds(aliceDb.collection("app_config").doc("public").get());
   await assertFails(unauthDb.collection("app_config").doc("public").get());
 });

@@ -134,4 +134,7 @@
     <string name="message_notification_fallback_sender">New message</string>
     <string name="call_video_fit_screen">Show full video without cropping</string>
     <string name="call_video_fill_screen">Zoom video to fill screen</string>
+    <string name="call_retry_network">Reconnect Call</string>
+    <string name="call_cross_network_relay_hint">Cross-network connection is slow. A TURN relay may be needed for mobile data/strict NAT — configure it in Admin Console.</string>
+    <string name="admin_tab_network_label">Network &amp; TURN</string>
 </resources>
