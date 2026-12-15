@@ -92,6 +92,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
+import com.example.data.CallSession
 import com.example.data.PublishedVideo
 import com.example.data.VideoComment
 import com.example.data.resolveIsUserOnline
@@ -100,6 +101,7 @@ import com.example.media.FirebaseStorageVideoUploader
 import com.example.media.FirestoreVideoMediaStore
 import com.example.media.PulseCastVideoPlayer
 import com.example.media.decodeBase64ToBitmap
+import com.example.media.formatBackgroundMusicBadge
 import com.example.media.formatDuration
 import com.example.ui.PulseCastViewModel
 import com.example.ui.UiState
@@ -110,6 +112,8 @@ import com.example.ui.adapters.VideoFeedRecyclerAdapter
 import com.example.ui.adapters.VideoFeedUiItem
 import com.example.ui.adapters.configureOptimizedRecyclerView
 import com.example.ui.adapters.rememberRecyclerThemePalette
+import com.example.ui.components.LiveStreamStudioDeck
+import com.example.ui.components.VideoDetailBackgroundMusicCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -131,9 +135,15 @@ fun VideoFeedScreen(
     val uploadState by viewModel.videoUploadState.collectAsStateWithLifecycle()
     val playbackSources by viewModel.playbackSources.collectAsStateWithLifecycle()
     val syncingVideoIds by viewModel.syncingVideoIds.collectAsStateWithLifecycle()
+    val callsState by viewModel.callsState.collectAsStateWithLifecycle()
 
     val creatorsById = remember(creatorsState) {
         (creatorsState as? UiState.Success)?.data?.associateBy { it.userId }.orEmpty()
+    }
+    val liveSessions = remember(callsState) {
+        (callsState as? UiState.Success)?.data?.filter {
+            !it.status.equals("ended", ignoreCase = true)
+        }.orEmpty()
     }
 
     var activeCategory by remember { mutableStateOf("All") }
@@ -174,7 +184,10 @@ fun VideoFeedScreen(
             isSyncingToCloud = selectedVideo.id in syncingVideoIds,
             onShareVideo = { viewModel.notifyVideoLinkCopied(selectedVideo) },
             creatorsById = creatorsById,
-            onCommentAuthorClick = { uid, name -> viewModel.openCreatorProfile(uid, name) }
+            onCommentAuthorClick = { uid, name -> viewModel.openCreatorProfile(uid, name) },
+            onUpdateBackgroundMusic = { trackId, volumePct ->
+                viewModel.updateVideoBackgroundMusic(selectedVideo.id, trackId, volumePct)
+            }
         )
     } else {
         VideoFeedContent(
@@ -197,7 +210,19 @@ fun VideoFeedScreen(
             onVideoClick = { video ->
                 viewModel.selectVideo(video.id)
             },
-            modifier = modifier
+            modifier = modifier,
+            liveSessions = liveSessions,
+            currentUserId = viewModel.currentUserId,
+            showLiveStudioDeck = true,
+            onStartLiveStream = { trackId, volumePct ->
+                viewModel.startLiveStreamSession("video", trackId, volumePct)
+            },
+            onOpenLiveSession = { session ->
+                viewModel.joinCallByCode(session.roomCode)
+            },
+            onUpdateLiveSessionMusic = { callId, trackId, volumePct ->
+                viewModel.updateCallSessionBackgroundMusic(callId, trackId, volumePct)
+            }
         )
     }
 
@@ -225,7 +250,7 @@ fun VideoFeedScreen(
                         showPublishDialog = false
                     }
                 },
-                onSubmit = { title, desc, category, localUri, externalUrl, mimeType, coverKey, thumbBase64, visibility, durationSec ->
+                onSubmit = { title, desc, category, localUri, externalUrl, mimeType, coverKey, thumbBase64, visibility, durationSec, bgTrackId, bgTrackVolume ->
                     viewModel.uploadAndPublishVideo(
                         title = title,
                         description = desc,
@@ -237,6 +262,8 @@ fun VideoFeedScreen(
                         thumbnailBase64 = thumbBase64,
                         visibility = visibility,
                         durationSec = durationSec,
+                        backgroundTrackId = bgTrackId,
+                        backgroundTrackVolume = bgTrackVolume,
                         onComplete = {
                             viewModel.resetVideoUploadState()
                             showPublishDialog = false
@@ -261,7 +288,13 @@ internal fun VideoFeedContent(
     onToggleLike: (PublishedVideo) -> Unit = {},
     onShareClick: (PublishedVideo) -> Unit = {},
     onVideoClick: (PublishedVideo) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveSessions: List<CallSession> = emptyList(),
+    currentUserId: String = "",
+    showLiveStudioDeck: Boolean = false,
+    onStartLiveStream: (trackId: String?, volumePct: Int?) -> Unit = { _, _ -> },
+    onOpenLiveSession: (CallSession) -> Unit = {},
+    onUpdateLiveSessionMusic: (callId: String, trackId: String?, volumePct: Int?) -> Unit = { _, _, _ -> }
 ) {
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -296,6 +329,16 @@ internal fun VideoFeedContent(
                         modifier = Modifier.testTag("category_chip_${category.lowercase()}")
                     )
                 }
+            }
+
+            if (showLiveStudioDeck || liveSessions.isNotEmpty()) {
+                LiveStreamStudioDeck(
+                    liveSessions = liveSessions,
+                    currentUserId = currentUserId,
+                    onStartLiveStream = onStartLiveStream,
+                    onOpenLiveSession = onOpenLiveSession,
+                    onUpdateSessionMusic = onUpdateLiveSessionMusic
+                )
             }
 
             when (videosState) {
@@ -535,6 +578,22 @@ internal fun VideoFeedCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+                val musicBadge = formatBackgroundMusicBadge(video.backgroundTrackId, video.backgroundTrackVolume)
+                if (musicBadge.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "♪ $musicBadge",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -805,12 +864,14 @@ internal fun VideoDetailScreen(
     isSyncingToCloud: Boolean = false,
     onShareVideo: () -> Unit = {},
     creatorsById: Map<String, com.example.data.CreatorProfile> = emptyMap(),
-    onCommentAuthorClick: ((String, String?) -> Unit)? = null
+    onCommentAuthorClick: ((String, String?) -> Unit)? = null,
+    onUpdateBackgroundMusic: (trackId: String?, volumePct: Int?) -> Unit = { _, _ -> }
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     var commentDraft by remember { mutableStateOf("") }
     var copiedToClipboard by remember(video.id) { mutableStateOf(false) }
+    var isMediaPlaying by remember(video.id) { mutableStateOf(false) }
     LaunchedEffect(copiedToClipboard) {
         if (copiedToClipboard) {
             delay(2000L)
@@ -884,7 +945,10 @@ internal fun VideoDetailScreen(
                             PulseCastVideoPlayer(
                                 videoUri = state.uri,
                                 autoPlay = true,
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier.fillMaxSize(),
+                                onIsPlayingChanged = { playing ->
+                                    isMediaPlaying = playing
+                                }
                             )
                         }
 
@@ -1138,6 +1202,13 @@ internal fun VideoDetailScreen(
                             )
                         }
                     }
+
+                    VideoDetailBackgroundMusicCard(
+                        video = video,
+                        isOwnedByUser = isOwnedByUser,
+                        isMediaPlaying = isMediaPlaying,
+                        onUpdateBackgroundMusic = onUpdateBackgroundMusic
+                    )
                 }
             }
 

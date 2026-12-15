@@ -6,14 +6,25 @@ import {
   Music,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Scan,
   Send,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Volume2,
+  VolumeX,
   X
 } from "lucide-react";
+import {
+  backgroundMusicPlayer,
+  clampBackgroundMusicVolume,
+  DEFAULT_BACKGROUND_MUSIC_VOLUME,
+  formatBackgroundMusicBadge,
+  resolveBackgroundMusicTrack,
+  type BackgroundMusicTrackId
+} from "../backgroundMusic";
 import {
   MAX_FIRESTORE_VIDEO_BYTES,
   addComment,
@@ -23,6 +34,8 @@ import {
   observeIsVideoLiked,
   resolvePlayableMediaSource,
   toggleVideoLike,
+  updateCallSessionBackgroundMusic,
+  updateVideoBackgroundMusic,
   uploadAndPublishVideo,
   type ResolvedPlayableMedia
 } from "../repository";
@@ -33,7 +46,8 @@ import {
   isLikelyAudioFile,
   toThumbnailDataUrl
 } from "../mediaUtils";
-import type { PublishedVideo, VideoCategory, VideoComment } from "../types";
+import type { CallSession, PublishedVideo, VideoCategory, VideoComment } from "../types";
+import { BackgroundMusicSelector } from "./BackgroundMusicSelector";
 
 const CATEGORIES: ("All" | VideoCategory)[] = [
   "All",
@@ -49,8 +63,11 @@ interface FeedViewProps {
   uid: string;
   authorName: string;
   videos: PublishedVideo[];
+  liveSessions?: CallSession[];
   selectedVideo: PublishedVideo | null;
   onSelectVideo: (video: PublishedVideo | null) => void;
+  onStartLiveStream?: () => void;
+  onOpenLiveSession?: (session: CallSession) => void;
   showUploadModal: boolean;
   onOpenUploadModal: (open: boolean) => void;
   onNotify: (message: string) => void;
@@ -60,13 +77,71 @@ export function FeedView({
   uid,
   authorName,
   videos,
+  liveSessions = [],
   selectedVideo,
   onSelectVideo,
+  onStartLiveStream,
+  onOpenLiveSession,
   showUploadModal,
   onOpenUploadModal,
   onNotify
 }: FeedViewProps) {
   const [selectedCategory, setSelectedCategory] = useState<"All" | VideoCategory>("All");
+  const [editingLiveSessionId, setEditingLiveSessionId] = useState<string | null>(null);
+  const [liveTrackDraft, setLiveTrackDraft] = useState<BackgroundMusicTrackId>("none");
+  const [liveVolumeDraft, setLiveVolumeDraft] = useState<number>(DEFAULT_BACKGROUND_MUSIC_VOLUME);
+  const [savingLiveMusic, setSavingLiveMusic] = useState(false);
+  const [listeningLiveSessionId, setListeningLiveSessionId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!listeningLiveSessionId) return;
+    const session = liveSessions.find((s) => s.id === listeningLiveSessionId);
+    const track = session ? resolveBackgroundMusicTrack(session.backgroundTrackId) : null;
+    if (!session || !track) {
+      backgroundMusicPlayer.stop();
+      setListeningLiveSessionId(null);
+      return;
+    }
+    backgroundMusicPlayer.play(track.id, clampBackgroundMusicVolume(session.backgroundTrackVolume));
+  }, [liveSessions, listeningLiveSessionId]);
+
+  useEffect(() => {
+    return () => {
+      backgroundMusicPlayer.stop();
+    };
+  }, []);
+
+  const openLiveMusicEditor = (session: CallSession) => {
+    if (editingLiveSessionId === session.id) {
+      setEditingLiveSessionId(null);
+      return;
+    }
+    const existingTrack = resolveBackgroundMusicTrack(session.backgroundTrackId);
+    setLiveTrackDraft(existingTrack ? existingTrack.id : "none");
+    setLiveVolumeDraft(clampBackgroundMusicVolume(session.backgroundTrackVolume));
+    setEditingLiveSessionId(session.id);
+  };
+
+  const handleSaveLiveSessionMusic = async (session: CallSession) => {
+    setSavingLiveMusic(true);
+    try {
+      await updateCallSessionBackgroundMusic(
+        session.id,
+        liveTrackDraft === "none" ? null : liveTrackDraft,
+        liveVolumeDraft
+      );
+      setEditingLiveSessionId(null);
+      onNotify(
+        liveTrackDraft === "none"
+          ? `Removed background music from live session ${session.roomCode}.`
+          : `Updated live session ${session.roomCode} music to ${formatBackgroundMusicBadge(liveTrackDraft, liveVolumeDraft)}.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not update live session background music.");
+    } finally {
+      setSavingLiveMusic(false);
+    }
+  };
 
   const filteredVideos =
     selectedCategory === "All"
@@ -105,6 +180,144 @@ export function FeedView({
         ))}
       </div>
 
+      {(liveSessions.length > 0 || selectedCategory === "Live") && (
+        <section className="live-feed-deck" aria-label="Live stream sessions background music">
+          <div className="live-feed-deck-header">
+            <div>
+              <div className="live-feed-deck-title">
+                <Radio size={15} />
+                <span>Live Stream Sessions ({liveSessions.length})</span>
+              </div>
+              <div className="live-feed-deck-subtitle">
+                Pick background music for active studio broadcasts or launch a live stream.
+              </div>
+            </div>
+            {onStartLiveStream && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onStartLiveStream}
+              >
+                <Radio size={14} />
+                Go Live
+              </button>
+            )}
+          </div>
+
+          {liveSessions.length === 0 ? (
+            <div className="live-feed-empty">
+              No active live stream sessions right now. Start a live room to cue studio background music.
+            </div>
+          ) : (
+            <div className="live-session-list">
+              {liveSessions.map((session) => {
+                const trackBadge = formatBackgroundMusicBadge(
+                  session.backgroundTrackId,
+                  session.backgroundTrackVolume
+                );
+                const isParticipant = (session.participantIds || []).includes(uid);
+                const isEditing = editingLiveSessionId === session.id;
+                const isListening = listeningLiveSessionId === session.id;
+                const hasTrack = Boolean(resolveBackgroundMusicTrack(session.backgroundTrackId));
+
+                return (
+                  <div key={session.id} className="live-session-card">
+                    <div className="live-session-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span className={`badge ${session.status === "active" ? "green" : "amber"}`}>
+                            {session.status === "active" ? "LIVE" : "RINGING"}
+                          </span>
+                          <strong style={{ fontSize: "0.92rem" }}>
+                            {session.hostName || "Studio Host"} · {session.roomCode}
+                          </strong>
+                          {trackBadge && (
+                            <span className="badge violet">
+                              <Music size={11} />
+                              {trackBadge}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {hasTrack && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${isListening ? "btn-primary" : "btn-secondary"}`}
+                            onClick={() => {
+                              if (isListening) {
+                                backgroundMusicPlayer.stop();
+                                setListeningLiveSessionId(null);
+                              } else {
+                                setListeningLiveSessionId(session.id);
+                              }
+                            }}
+                          >
+                            {isListening ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                            {isListening ? "Mute BG" : "Listen BG"}
+                          </button>
+                        )}
+                        {isParticipant && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${isEditing ? "btn-primary" : "btn-secondary"}`}
+                            onClick={() => openLiveMusicEditor(session)}
+                          >
+                            <Music size={14} />
+                            {isEditing ? "Close Music" : "Set Music"}
+                          </button>
+                        )}
+                        {onOpenLiveSession && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => onOpenLiveSession(session)}
+                          >
+                            Open Room
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="live-session-music-editor">
+                        <BackgroundMusicSelector
+                          selectedTrackId={liveTrackDraft}
+                          volumePct={liveVolumeDraft}
+                          onSelectTrack={setLiveTrackDraft}
+                          onChangeVolume={setLiveVolumeDraft}
+                          disabled={savingLiveMusic}
+                          compact
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={savingLiveMusic}
+                            onClick={() => setEditingLiveSessionId(null)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={savingLiveMusic}
+                            onClick={() => void handleSaveLiveSessionMusic(session)}
+                          >
+                            {savingLiveMusic ? "Saving..." : "Apply to Live Stream"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {filteredVideos.length === 0 ? (
         <div className="empty-state" style={{ marginTop: 22 }}>
           <Film size={34} style={{ marginBottom: 10, color: "#22d3ee" }} />
@@ -126,6 +339,7 @@ export function FeedView({
           {filteredVideos.map((video) => {
             const thumb = toThumbnailDataUrl(video.thumbnailBase64);
             const isAudio = isAudioTrackVideo(video) || video.category === "Music";
+            const bgTrack = resolveBackgroundMusicTrack(video.backgroundTrackId);
             return (
               <article key={video.id} className="video-card">
                 <div className="thumb-wrap" onClick={() => onSelectVideo(video)}>
@@ -146,8 +360,16 @@ export function FeedView({
                 </div>
 
                 <div className="video-body">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span className="badge">{video.category || "Studio"}</span>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span className="badge">{video.category || "Studio"}</span>
+                      {bgTrack && (
+                        <span className="badge violet" title={`Background track: ${bgTrack.title}`}>
+                          <Music size={11} />
+                          {bgTrack.title}
+                        </span>
+                      )}
+                    </div>
                     {video.visibility === "private" && <span className="badge amber">Draft</span>}
                   </div>
                   <div className="video-title" onClick={() => onSelectVideo(video)}>
@@ -238,8 +460,47 @@ function VideoDetailModal({
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [bgMusicMuted, setBgMusicMuted] = useState(false);
+  const [isEditingMusic, setIsEditingMusic] = useState(false);
+  const [draftTrackId, setDraftTrackId] = useState<BackgroundMusicTrackId>(() => {
+    const resolved = resolveBackgroundMusicTrack(video.backgroundTrackId);
+    return resolved ? resolved.id : "none";
+  });
+  const [draftVolume, setDraftVolume] = useState<number>(() =>
+    clampBackgroundMusicVolume(video.backgroundTrackVolume)
+  );
+  const [savingMusic, setSavingMusic] = useState(false);
+  const [isMediaPlaying, setIsMediaPlaying] = useState(false);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const resolved = resolveBackgroundMusicTrack(video.backgroundTrackId);
+    setDraftTrackId(resolved ? resolved.id : "none");
+    setDraftVolume(clampBackgroundMusicVolume(video.backgroundTrackVolume));
+  }, [video.id, video.backgroundTrackId, video.backgroundTrackVolume]);
+
+  useEffect(() => {
+    if (isEditingMusic) return;
+    const track = resolveBackgroundMusicTrack(video.backgroundTrackId);
+    if (!track || bgMusicMuted || !isMediaPlaying) {
+      backgroundMusicPlayer.stop();
+      return;
+    }
+    backgroundMusicPlayer.play(track.id, clampBackgroundMusicVolume(video.backgroundTrackVolume));
+  }, [
+    video.backgroundTrackId,
+    video.backgroundTrackVolume,
+    bgMusicMuted,
+    isMediaPlaying,
+    isEditingMusic
+  ]);
+
+  useEffect(() => {
+    return () => {
+      backgroundMusicPlayer.stop();
+    };
+  }, []);
 
   useEffect(() => {
     const unsubLike = observeIsVideoLiked(video.id, uid, setLiked);
@@ -443,10 +704,16 @@ function VideoDetailModal({
                     void attemptUnmutedPlay(el);
                   }
                 }}
-                onPlay={() => setAutoplayBlocked(false)}
-                onError={() =>
-                  setMediaError("Browser could not decode this video/audio stream.")
-                }
+                onPlay={() => {
+                  setAutoplayBlocked(false);
+                  setIsMediaPlaying(true);
+                }}
+                onPause={() => setIsMediaPlaying(false)}
+                onEnded={() => setIsMediaPlaying(false)}
+                onError={() => {
+                  setIsMediaPlaying(false);
+                  setMediaError("Browser could not decode this video/audio stream.");
+                }}
               />
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
@@ -471,6 +738,98 @@ function VideoDetailModal({
             </div>
           </div>
         ) : null}
+
+        {(resolveBackgroundMusicTrack(video.backgroundTrackId) || video.authorId === uid) && (
+          <div className="detail-bg-music-panel">
+            <div className="detail-bg-music-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <Music size={15} style={{ color: "var(--accent-cyan)" }} />
+                <span style={{ fontSize: "0.84rem", fontWeight: 600 }}>
+                  {resolveBackgroundMusicTrack(video.backgroundTrackId)
+                    ? `Background Music: ${formatBackgroundMusicBadge(
+                        video.backgroundTrackId,
+                        video.backgroundTrackVolume
+                      )}`
+                    : "No background music selected"}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {resolveBackgroundMusicTrack(video.backgroundTrackId) && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${bgMusicMuted ? "btn-secondary" : "btn-primary"}`}
+                    onClick={() => setBgMusicMuted((prev) => !prev)}
+                  >
+                    {bgMusicMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                    {bgMusicMuted ? "Unmute Track" : "Mute Track"}
+                  </button>
+                )}
+                {video.authorId === uid && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setIsEditingMusic((prev) => !prev)}
+                  >
+                    <SlidersHorizontal size={14} />
+                    {isEditingMusic ? "Close" : "Change Track"}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isEditingMusic && video.authorId === uid && (
+              <div style={{ marginTop: 10 }}>
+                <BackgroundMusicSelector
+                  selectedTrackId={draftTrackId}
+                  volumePct={draftVolume}
+                  onSelectTrack={setDraftTrackId}
+                  onChangeVolume={setDraftVolume}
+                  disabled={savingMusic}
+                  compact
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={savingMusic}
+                    onClick={() => setIsEditingMusic(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={savingMusic}
+                    onClick={async () => {
+                      setSavingMusic(true);
+                      try {
+                        await updateVideoBackgroundMusic(
+                          video.id,
+                          draftTrackId === "none" ? null : draftTrackId,
+                          draftVolume
+                        );
+                        setIsEditingMusic(false);
+                        onNotify(
+                          draftTrackId === "none"
+                            ? "Background music removed."
+                            : `Saved background music: ${formatBackgroundMusicBadge(draftTrackId, draftVolume)}`
+                        );
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? err.message : "Failed to save background music."
+                        );
+                      } finally {
+                        setSavingMusic(false);
+                      }
+                    }}
+                  >
+                    {savingMusic ? "Saving..." : "Save Track"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {video.description && (
           <p style={{ color: "var(--text-secondary)", lineHeight: 1.55, marginTop: 14 }}>
@@ -549,6 +908,10 @@ function VideoUploadModal({
   const [externalUrl, setExternalUrl] = useState("");
   const [durationSec, setDurationSec] = useState(15);
   const [thumbnailBase64, setThumbnailBase64] = useState<string | null>(null);
+  const [backgroundTrackId, setBackgroundTrackId] = useState<BackgroundMusicTrackId>("none");
+  const [backgroundTrackVolume, setBackgroundTrackVolume] = useState<number>(
+    DEFAULT_BACKGROUND_MUSIC_VOLUME
+  );
   const [preparingFile, setPreparingFile] = useState(false);
   const [uploadStage, setUploadStage] = useState<"idle" | "uploading" | "saving">("idle");
   const [progress, setProgress] = useState(0);
@@ -615,11 +978,14 @@ function VideoUploadModal({
         thumbnailBase64,
         visibility,
         durationSec,
+        backgroundTrackId: backgroundTrackId === "none" ? null : backgroundTrackId,
+        backgroundTrackVolume: backgroundTrackId === "none" ? null : backgroundTrackVolume,
         onProgress: (stage, pct) => {
           setUploadStage(stage);
           setProgress(pct);
         }
       });
+      backgroundMusicPlayer.stop();
       onNotify("Published to PulseCast.");
       onClose();
     } catch (err) {
@@ -779,6 +1145,14 @@ function VideoUploadModal({
               </select>
             </div>
           </div>
+
+          <BackgroundMusicSelector
+            selectedTrackId={backgroundTrackId}
+            volumePct={backgroundTrackVolume}
+            onSelectTrack={setBackgroundTrackId}
+            onChangeVolume={setBackgroundTrackVolume}
+            disabled={isBusy}
+          />
 
           {isBusy && (
             <div>

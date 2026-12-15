@@ -45,6 +45,8 @@ export interface PublishedVideo {
   coverKey?: string | null;
   thumbnailBase64?: string | null;
   visibility: "public" | "private" | string;
+  backgroundTrackId?: string | null;
+  backgroundTrackVolume?: number | null;
   likesCount: number;
   commentsCount: number;
   durationSec: number;
@@ -75,6 +77,19 @@ export interface ChatThread {
   updatedAt?: Timestamp | null;
 }
 
+export const CHAT_REACTION_EMOJIS = [
+  "👍",
+  "❤️",
+  "😂",
+  "😮",
+  "😢",
+  "🙏",
+  "🔥",
+  "👏"
+] as const;
+
+export type ChatReactionEmoji = (typeof CHAT_REACTION_EMOJIS)[number];
+
 export interface ChatMessage {
   id: string;
   chatId: string;
@@ -86,6 +101,7 @@ export interface ChatMessage {
   voiceDurationSec?: number | null;
   voiceBase64?: string | null;
   voiceMimeType?: string | null;
+  reactions?: Record<string, string[]> | null;
   participantIds: string[];
   isRead: boolean;
   createdAt?: Timestamp | null;
@@ -100,6 +116,8 @@ export interface CallSession {
   status: "ringing" | "active" | "ended" | string;
   participantIds: string[];
   participantNames?: string[] | null;
+  backgroundTrackId?: string | null;
+  backgroundTrackVolume?: number | null;
   durationSec: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;

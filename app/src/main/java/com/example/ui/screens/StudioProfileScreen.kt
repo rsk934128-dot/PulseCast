@@ -259,7 +259,7 @@ fun StudioProfileScreen(
                         showUploadForm = false
                     }
                 },
-                onSubmit = { title, desc, category, localUri, externalUrl, mimeType, coverKey, thumbBase64, visibility, durationSec ->
+                onSubmit = { title, desc, category, localUri, externalUrl, mimeType, coverKey, thumbBase64, visibility, durationSec, bgTrackId, bgTrackVolume ->
                     viewModel.uploadAndPublishVideo(
                         title = title,
                         description = desc,
@@ -271,6 +271,8 @@ fun StudioProfileScreen(
                         thumbnailBase64 = thumbBase64,
                         visibility = visibility,
                         durationSec = durationSec,
+                        backgroundTrackId = bgTrackId,
+                        backgroundTrackVolume = bgTrackVolume,
                         onComplete = {
                             viewModel.resetVideoUploadState()
                             showUploadForm = false

@@ -170,6 +170,8 @@ service cloud.firestore {
              (!('videoUri' in data) || data.videoUri == null || (data.videoUri is string && data.videoUri.size() <= 2000)) &&
              (!('coverKey' in data) || data.coverKey == null || (data.coverKey is string && data.coverKey.size() <= 64)) &&
              (!('thumbnailBase64' in data) || data.thumbnailBase64 == null || (data.thumbnailBase64 is string && data.thumbnailBase64.size() <= 250000)) &&
+             (!('backgroundTrackId' in data) || data.backgroundTrackId == null || (data.backgroundTrackId is string && data.backgroundTrackId.size() <= 64)) &&
+             (!('backgroundTrackVolume' in data) || data.backgroundTrackVolume == null || (data.backgroundTrackVolume is int && data.backgroundTrackVolume >= 0 && data.backgroundTrackVolume <= 100)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -193,7 +195,7 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
                        isValidId(videoId) &&
                        incoming().keys().hasAll(['authorId', 'authorName', 'title', 'category', 'visibility', 'likesCount', 'commentsCount', 'durationSec', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['authorId', 'authorName', 'title', 'description', 'category', 'videoUri', 'coverKey', 'thumbnailBase64', 'visibility', 'likesCount', 'commentsCount', 'durationSec', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'title', 'description', 'category', 'videoUri', 'coverKey', 'thumbnailBase64', 'visibility', 'backgroundTrackId', 'backgroundTrackVolume', 'likesCount', 'commentsCount', 'durationSec', 'createdAt', 'updatedAt']) &&
                        isValidVideo(incoming()) &&
                        incoming().authorId == request.auth.uid &&
                        incoming().likesCount == 0 &&
@@ -205,7 +207,7 @@ service cloud.firestore {
                        incoming().authorId == existing().authorId &&
                        incoming().createdAt == existing().createdAt && (
                          ((existing().authorId == request.auth.uid || isAdmin()) &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'category', 'videoUri', 'visibility', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'category', 'videoUri', 'visibility', 'backgroundTrackId', 'backgroundTrackVolume', 'updatedAt'])) ||
                          (incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt']) &&
                           incoming().likesCount == existing().likesCount + 1 &&
                           existsAfter(/databases/$(database)/documents/videos/$(videoId)/likes/$(request.auth.uid))) ||
@@ -325,6 +327,43 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
+    function isValidReactionUidList(uids) {
+      return uids is list &&
+             uids.size() >= 1 &&
+             uids.size() <= 20;
+    }
+
+    function isValidReactionsMap(reactions) {
+      return reactions is map &&
+             reactions.size() <= 8 &&
+             reactions.keys().hasOnly(['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '👏']) &&
+             (!('👍' in reactions) || isValidReactionUidList(reactions['👍'])) &&
+             (!('❤️' in reactions) || isValidReactionUidList(reactions['❤️'])) &&
+             (!('😂' in reactions) || isValidReactionUidList(reactions['😂'])) &&
+             (!('😮' in reactions) || isValidReactionUidList(reactions['😮'])) &&
+             (!('😢' in reactions) || isValidReactionUidList(reactions['😢'])) &&
+             (!('🙏' in reactions) || isValidReactionUidList(reactions['🙏'])) &&
+             (!('🔥' in reactions) || isValidReactionUidList(reactions['🔥'])) &&
+             (!('👏' in reactions) || isValidReactionUidList(reactions['👏']));
+    }
+
+    function reactionListDeltaOk(oldList, newList, uid) {
+      return oldList == newList ||
+             (newList.size() == oldList.size() + 1 && newList.hasAll(oldList) && newList.removeAll(oldList) == [uid]) ||
+             (oldList.size() == newList.size() + 1 && oldList.hasAll(newList) && oldList.removeAll(newList) == [uid]);
+    }
+
+    function isValidReactionsDelta(oldMap, newMap, uid) {
+      return reactionListDeltaOk(oldMap.get('👍', []), newMap.get('👍', []), uid) &&
+             reactionListDeltaOk(oldMap.get('❤️', []), newMap.get('❤️', []), uid) &&
+             reactionListDeltaOk(oldMap.get('😂', []), newMap.get('😂', []), uid) &&
+             reactionListDeltaOk(oldMap.get('😮', []), newMap.get('😮', []), uid) &&
+             reactionListDeltaOk(oldMap.get('😢', []), newMap.get('😢', []), uid) &&
+             reactionListDeltaOk(oldMap.get('🙏', []), newMap.get('🙏', []), uid) &&
+             reactionListDeltaOk(oldMap.get('🔥', []), newMap.get('🔥', []), uid) &&
+             reactionListDeltaOk(oldMap.get('👏', []), newMap.get('👏', []), uid);
+    }
+
     function isValidMessage(data) {
       return data.chatId is string && data.chatId.size() >= 1 && data.chatId.size() <= 128 &&
              data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
@@ -335,6 +374,7 @@ service cloud.firestore {
              (!('voiceDurationSec' in data) || data.voiceDurationSec == null || (data.voiceDurationSec is int && data.voiceDurationSec >= 0 && data.voiceDurationSec <= 600)) &&
              (!('voiceBase64' in data) || data.voiceBase64 == null || (data.voiceBase64 is string && data.voiceBase64.size() <= 600000)) &&
              (!('voiceMimeType' in data) || data.voiceMimeType == null || (data.voiceMimeType is string && data.voiceMimeType.size() >= 1 && data.voiceMimeType.size() <= 64 && data.voiceMimeType.matches('^audio/[a-zA-Z0-9.+\\-]+(;.*)?$'))) &&
+             (!('reactions' in data) || data.reactions == null || isValidReactionsMap(data.reactions)) &&
              isValidBoundedStringList(data.participantIds, 1, 20) &&
              data.isRead is bool &&
              isValidTimestamp(data.createdAt);
@@ -370,8 +410,9 @@ service cloud.firestore {
                          isValidId(chatId) &&
                          isValidId(messageId) &&
                          incoming().keys().hasAll(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'participantIds', 'isRead', 'createdAt']) &&
-                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'imageBase64', 'voiceDurationSec', 'voiceBase64', 'voiceMimeType', 'participantIds', 'isRead', 'createdAt']) &&
+                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'messageType', 'text', 'imageBase64', 'voiceDurationSec', 'voiceBase64', 'voiceMimeType', 'reactions', 'participantIds', 'isRead', 'createdAt']) &&
                          isValidMessage(incoming()) &&
+                         (!('reactions' in incoming()) || incoming().reactions == null || incoming().reactions.size() == 0) &&
                          incoming().senderId == request.auth.uid &&
                          incoming().chatId == chatId &&
                          (request.auth.uid in incoming().participantIds) &&
@@ -380,12 +421,18 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
-                         isValidMessage(incoming()) &&
                          (request.auth.uid in existing().participantIds) &&
-                         incoming().senderId == existing().senderId &&
-                         incoming().chatId == existing().chatId &&
-                         incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) &&
+                         incoming().isRead is bool;
+
+        allow update: if isSignedIn() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         (request.auth.uid in existing().participantIds) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reactions']) &&
+                         ('reactions' in incoming()) &&
+                         isValidReactionsMap(incoming().reactions) &&
+                         isValidReactionsDelta(existing().get('reactions', {}), incoming().reactions, request.auth.uid);
 
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) && existing().senderId == request.auth.uid;
       }
@@ -400,6 +447,8 @@ service cloud.firestore {
              data.status is string && data.status in ['ringing', 'active', 'ended'] &&
              isValidBoundedStringList(data.participantIds, 1, 12) &&
              (!('participantNames' in data) || data.participantNames == null || isValidBoundedStringList(data.participantNames, 0, 12)) &&
+             (!('backgroundTrackId' in data) || data.backgroundTrackId == null || (data.backgroundTrackId is string && data.backgroundTrackId.size() <= 64)) &&
+             (!('backgroundTrackVolume' in data) || data.backgroundTrackVolume == null || (data.backgroundTrackVolume is int && data.backgroundTrackVolume >= 0 && data.backgroundTrackVolume <= 100)) &&
              data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400 &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
@@ -412,7 +461,7 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
                        isValidId(callId) &&
                        incoming().keys().hasAll(['hostId', 'hostName', 'roomCode', 'callType', 'status', 'participantIds', 'durationSec', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['hostId', 'hostName', 'roomCode', 'callType', 'status', 'participantIds', 'participantNames', 'durationSec', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['hostId', 'hostName', 'roomCode', 'callType', 'status', 'participantIds', 'participantNames', 'backgroundTrackId', 'backgroundTrackVolume', 'durationSec', 'createdAt', 'updatedAt']) &&
                        isValidCallSession(incoming()) &&
                        incoming().hostId == request.auth.uid &&
                        (request.auth.uid in incoming().participantIds) &&
@@ -425,13 +474,13 @@ service cloud.firestore {
                        incoming().roomCode == existing().roomCode &&
                        incoming().createdAt == existing().createdAt && (
                          (isAdmin() &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'durationSec', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'durationSec', 'backgroundTrackId', 'backgroundTrackVolume', 'updatedAt'])) ||
                          (existing().status != 'ended' && (
                            (incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'participantNames', 'status', 'updatedAt']) &&
                             (request.auth.uid in incoming().participantIds) &&
                             incoming().status == 'active') ||
                            ((request.auth.uid in existing().participantIds) &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'durationSec', 'updatedAt']))
+                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'durationSec', 'backgroundTrackId', 'backgroundTrackVolume', 'updatedAt']))
                          ))
                        );
 

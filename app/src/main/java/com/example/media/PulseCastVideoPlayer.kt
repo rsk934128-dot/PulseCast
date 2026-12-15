@@ -106,7 +106,8 @@ fun PulseCastVideoPlayer(
     autoPlay: Boolean = true,
     externalPlayer: Player? = null,
     renderSurface: Boolean = true,
-    onFullscreenChange: ((Boolean) -> Unit)? = null
+    onFullscreenChange: ((Boolean) -> Unit)? = null,
+    onIsPlayingChanged: ((Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -147,6 +148,10 @@ fun PulseCastVideoPlayer(
             volumeLevel = currentVol
             if (currentVol > 0f) lastNonZeroVolume = currentVol
         }
+    }
+
+    LaunchedEffect(isPlaying) {
+        onIsPlayingChanged?.invoke(isPlaying)
     }
 
     DisposableEffect(player) {

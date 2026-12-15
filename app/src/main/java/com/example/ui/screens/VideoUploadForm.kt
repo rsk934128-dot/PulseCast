@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.R
+import com.example.media.DEFAULT_BACKGROUND_MUSIC_VOLUME
 import com.example.media.MAX_FIRESTORE_VIDEO_BYTES
 import com.example.media.PulseCastVideoPlayer
 import com.example.media.decodeBase64ToBitmap
@@ -88,6 +89,7 @@ import com.example.permissions.PermissionManager
 import com.example.permissions.PermissionManagerScope
 import com.example.permissions.PermissionRequestCard
 import com.example.ui.VideoUploadUiState
+import com.example.ui.components.BackgroundMusicSelector
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -107,7 +109,9 @@ fun VideoUploadFormScreen(
         coverKey: String?,
         thumbnailBase64: String?,
         visibility: String,
-        durationSec: Long
+        durationSec: Long,
+        backgroundTrackId: String?,
+        backgroundTrackVolume: Int?
     ) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -126,6 +130,8 @@ fun VideoUploadFormScreen(
     var externalVideoUrl by remember { mutableStateOf("") }
     var thumbnailBase64 by remember { mutableStateOf<String?>(null) }
     var durationSec by remember { mutableLongStateOf(0L) }
+    var backgroundTrackId by remember { mutableStateOf<String?>(null) }
+    var backgroundTrackVolume by remember { mutableStateOf(DEFAULT_BACKGROUND_MUSIC_VOLUME) }
     var isProcessingMedia by remember { mutableStateOf(false) }
     var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
     var launchCaptureOnGrant by remember { mutableStateOf(false) }
@@ -294,9 +300,15 @@ fun VideoUploadFormScreen(
                 coverKey,
                 thumbnailBase64,
                 visibility,
-                durationSec
+                durationSec,
+                backgroundTrackId,
+                if (backgroundTrackId != null) backgroundTrackVolume else null
             )
         },
+        backgroundTrackId = backgroundTrackId,
+        onBackgroundTrackChange = { backgroundTrackId = it },
+        backgroundTrackVolume = backgroundTrackVolume,
+        onBackgroundTrackVolumeChange = { backgroundTrackVolume = it },
         modifier = modifier
     )
 }
@@ -331,7 +343,11 @@ fun VideoUploadFormContent(
     onSubmit: () -> Unit,
     modifier: Modifier = Modifier,
     showInlinePlayerPreview: Boolean = true,
-    onPickAudio: () -> Unit = {}
+    onPickAudio: () -> Unit = {},
+    backgroundTrackId: String? = null,
+    onBackgroundTrackChange: (String?) -> Unit = {},
+    backgroundTrackVolume: Int = DEFAULT_BACKGROUND_MUSIC_VOLUME,
+    onBackgroundTrackVolumeChange: (Int) -> Unit = {}
 ) {
     val isBusy = uploadState is VideoUploadUiState.Uploading ||
         uploadState is VideoUploadUiState.SavingMetadata
@@ -690,6 +706,14 @@ fun VideoUploadFormContent(
                                 contentScale = ContentScale.Crop
                             )
                         }
+
+                        BackgroundMusicSelector(
+                            selectedTrackId = backgroundTrackId,
+                            onSelectTrack = onBackgroundTrackChange,
+                            volumePct = backgroundTrackVolume,
+                            onVolumeChange = onBackgroundTrackVolumeChange,
+                            enabled = !isBusy
+                        )
                     }
                 }
 

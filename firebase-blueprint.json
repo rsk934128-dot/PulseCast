@@ -54,6 +54,8 @@
         "coverKey": { "type": "string" },
         "thumbnailBase64": { "type": "string" },
         "visibility": { "type": "string", "enum": ["public", "private"] },
+        "backgroundTrackId": { "type": "string", "description": "Optional studio background music track identifier" },
+        "backgroundTrackVolume": { "type": "integer", "description": "Background music mix volume percentage (0-100)" },
         "likesCount": { "type": "integer" },
         "commentsCount": { "type": "integer" },
         "durationSec": { "type": "integer" },
@@ -132,6 +134,7 @@
         "voiceDurationSec": { "type": "integer" },
         "voiceBase64": { "type": "string", "description": "Compact Base64-encoded browser or mobile voice note audio" },
         "voiceMimeType": { "type": "string", "description": "Audio MIME type (e.g. audio/webm, audio/mp4)" },
+        "reactions": { "type": "object", "description": "Map of emoji string to array of participant UIDs who reacted" },
         "participantIds": { "type": "array" },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -150,6 +153,8 @@
         "status": { "type": "string", "enum": ["ringing", "active", "ended"] },
         "participantIds": { "type": "array" },
         "participantNames": { "type": "array" },
+        "backgroundTrackId": { "type": "string", "description": "Optional live stream background music track identifier" },
+        "backgroundTrackVolume": { "type": "integer", "description": "Background music mix volume percentage (0-100)" },
         "durationSec": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

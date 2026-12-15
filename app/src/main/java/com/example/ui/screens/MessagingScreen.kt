@@ -9,14 +9,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,12 +40,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddReaction
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -80,18 +92,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.CHAT_REACTION_EMOJIS
 import com.example.data.ChatMessage
 import com.example.data.ChatThread
 import com.example.data.CreatorProfile
+import com.example.data.MessageReactionSummary
 import com.example.data.UserAccount
 import com.example.data.isRecentlyOnline
+import com.example.data.summarizeMessageReactions
 import com.example.media.VoiceNoteRecorder
 import com.example.media.decodeBase64ToBitmap
 import com.example.media.encodeUriImageToBase64
@@ -160,6 +178,9 @@ fun MessagingScreen(
             onSendVoice = { durationSec ->
                 viewModel.sendMessage(selectedChat, "voice", "Voice note", voiceDurationSec = durationSec)
             },
+            onToggleReaction = { msg, emoji ->
+                viewModel.toggleMessageReaction(selectedChat.id, msg.id, emoji)
+            },
             onStartCall = { callType ->
                 viewModel.startCall(callType, linkedChat = selectedChat)
                 onNavigateToCall()
@@ -222,6 +243,7 @@ private fun ChatConversationScreen(
     onSendText: (String) -> Unit,
     onSendImage: (String, String) -> Unit,
     onSendVoice: (Long) -> Unit,
+    onToggleReaction: (ChatMessage, String) -> Unit,
     onStartCall: (String) -> Unit,
     onViewCreatorProfile: ((String, String?) -> Unit)? = null,
     onShowNotice: (String) -> Unit = {},
@@ -295,6 +317,7 @@ private fun ChatConversationScreen(
             }
         },
         onPlayVoice = { voiceRecorder.playLastOrStop {} },
+        onToggleReaction = onToggleReaction,
         onStartCall = onStartCall,
         onViewCreatorProfile = onViewCreatorProfile,
         onShowNotice = onShowNotice,
@@ -321,12 +344,14 @@ internal fun ChatConversationContent(
     modifier: Modifier = Modifier,
     onViewCreatorProfile: ((String, String?) -> Unit)? = null,
     onCopyMessage: ((String) -> Unit)? = null,
+    onToggleReaction: (ChatMessage, String) -> Unit = { _, _ -> },
     onShowNotice: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     var messageDraft by remember { mutableStateOf("") }
     var fullScreenPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var copiedMessageId by remember { mutableStateOf<String?>(null) }
+    var activeReactionPickerMessageId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(copiedMessageId) {
         if (copiedMessageId != null) {
             delay(2000L)
@@ -453,8 +478,10 @@ internal fun ChatConversationContent(
                     }
                     MessageBubble(
                         message = msg,
+                        currentUserId = currentUserId,
                         isMine = msg.senderId == currentUserId,
                         isCopied = copiedMessageId == msg.id,
+                        showReactionPicker = activeReactionPickerMessageId == msg.id,
                         senderIsOnline = senderIsOnline,
                         senderPhotoUrl = senderProfile?.photoUrl,
                         senderAvatarBase64 = senderProfile?.avatarBase64,
@@ -464,6 +491,14 @@ internal fun ChatConversationContent(
                             null
                         },
                         onCopyText = { text -> handleCopyText(msg.id, text) },
+                        onToggleReactionPicker = {
+                            activeReactionPickerMessageId =
+                                if (activeReactionPickerMessageId == msg.id) null else msg.id
+                        },
+                        onSelectReaction = { emoji ->
+                            activeReactionPickerMessageId = null
+                            onToggleReaction(msg, emoji)
+                        },
                         onImageClick = { bmp -> fullScreenPhotoBitmap = bmp },
                         onPlayVoice = onPlayVoice
                     )
@@ -571,22 +606,29 @@ internal fun ChatConversationContent(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
+    currentUserId: String,
     isMine: Boolean,
     isCopied: Boolean = false,
+    showReactionPicker: Boolean = false,
     senderIsOnline: Boolean,
     senderPhotoUrl: String? = null,
     senderAvatarBase64: String? = null,
     onAvatarClick: (() -> Unit)? = null,
     onCopyText: (String) -> Unit = {},
+    onToggleReactionPicker: () -> Unit = {},
+    onSelectReaction: (String) -> Unit = {},
     onImageClick: (Bitmap) -> Unit = {},
     onPlayVoice: () -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
     val copyableText = message.text.trim()
+    val reactionSummaries = remember(message.reactions, currentUserId) {
+        summarizeMessageReactions(message.reactions, currentUserId)
+    }
 
     if (message.messageType == "call_event") {
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -627,131 +669,225 @@ private fun MessageBubble(
         MaterialTheme.colorScheme.onSurface
     }
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
-        verticalAlignment = Alignment.Bottom
+        horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
-        if (!isMine) {
-            UserAvatarWithStatus(
-                displayName = message.senderName,
-                isOnline = senderIsOnline,
-                avatarSize = 32.dp,
-                photoUrl = senderPhotoUrl,
-                avatarBase64 = senderAvatarBase64,
-                onClick = onAvatarClick,
-                indicatorTestTag = "message_avatar_online_indicator_${message.id}"
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-        }
-
-        Surface(
-            color = bubbleColor,
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (isMine) 18.dp else 4.dp,
-                bottomEnd = if (isMine) 4.dp else 18.dp
-            ),
-            modifier = Modifier
-                .widthIn(max = 276.dp)
-                .combinedClickable(
-                    onLongClick = {
-                        if (copyableText.isNotEmpty()) {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onCopyText(copyableText)
-                        }
-                    },
-                    onClick = {}
-                )
-                .testTag("message_bubble_${message.id}")
+        AnimatedVisibility(
+            visible = showReactionPicker,
+            enter = fadeIn() + scaleIn(initialScale = 0.88f, animationSpec = spring()),
+            exit = fadeOut() + scaleOut(targetScale = 0.9f)
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                if (!isMine) {
-                    Text(
-                        text = message.senderName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                }
-                val hasImageContent = message.messageType == "image" || !message.imageBase64.isNullOrBlank()
-                if (hasImageContent) {
-                    val bmp = remember(message.imageBase64) { decodeBase64ToBitmap(message.imageBase64) }
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Shared photo",
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 140.dp, max = 220.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onImageClick(bmp) }
-                                .testTag("message_image_${message.id}"),
-                            contentScale = ContentScale.Crop
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                    } else if (message.messageType == "image") {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .padding(bottom = 6.dp, start = if (isMine) 24.dp else 40.dp, end = if (isMine) 0.dp else 16.dp)
+                    .testTag("reaction_picker_${message.id}")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CHAT_REACTION_EMOJIS.forEachIndexed { idx, emoji ->
+                        val isActive = reactionSummaries.any { it.emoji == emoji && it.reactedByMe }
+                        val pickCd = stringResource(R.string.chat_pick_reaction_cd, emoji)
                         Surface(
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectReaction(emoji)
+                            },
+                            shape = CircleShape,
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                            } else {
+                                Color.Transparent
+                            },
+                            border = if (isActive) {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .size(38.dp)
+                                .semantics { contentDescription = pickCd }
+                                .testTag("reaction_option_${message.id}_$idx")
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Image,
-                                    contentDescription = null,
-                                    tint = contentColor.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = stringResource(R.string.chat_photo_unavailable),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = contentColor.copy(alpha = 0.8f)
-                                )
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(text = emoji, fontSize = 18.sp)
                             }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    if (copyableText.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                onCopyText(copyableText)
+                                onToggleReactionPicker()
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("reaction_picker_copy_${message.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = stringResource(R.string.chat_copy_message),
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
-                if (message.messageType == "voice") {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onPlayVoice)
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Play voice note", tint = contentColor)
-                        Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = contentColor)
-                        Spacer(modifier = Modifier.width(8.dp))
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            if (!isMine) {
+                UserAvatarWithStatus(
+                    displayName = message.senderName,
+                    isOnline = senderIsOnline,
+                    avatarSize = 32.dp,
+                    photoUrl = senderPhotoUrl,
+                    avatarBase64 = senderAvatarBase64,
+                    onClick = onAvatarClick,
+                    indicatorTestTag = "message_avatar_online_indicator_${message.id}"
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+
+            Surface(
+                color = bubbleColor,
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = if (isMine) 18.dp else 4.dp,
+                    bottomEnd = if (isMine) 4.dp else 18.dp
+                ),
+                modifier = Modifier
+                    .widthIn(max = 276.dp)
+                    .combinedClickable(
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleReactionPicker()
+                        },
+                        onClick = {}
+                    )
+                    .testTag("message_bubble_${message.id}")
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    if (!isMine) {
                         Text(
-                            text = formatDuration(message.voiceDurationSec ?: 1L),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = contentColor
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
                     }
-                } else if (message.text.isNotBlank()) {
-                    SelectionContainer {
-                        Text(
-                            text = message.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = contentColor
-                        )
+                    val hasImageContent = message.messageType == "image" || !message.imageBase64.isNullOrBlank()
+                    if (hasImageContent) {
+                        val bmp = remember(message.imageBase64) { decodeBase64ToBitmap(message.imageBase64) }
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Shared photo",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 140.dp, max = 220.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onImageClick(bmp) }
+                                    .testTag("message_image_${message.id}"),
+                                contentScale = ContentScale.Crop
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        } else if (message.messageType == "image") {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Image,
+                                        contentDescription = null,
+                                        tint = contentColor.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.chat_photo_unavailable),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = contentColor.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                     }
-                }
-                if (copyableText.isNotEmpty() || isMine) {
+                    if (message.messageType == "voice") {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onPlayVoice)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = "Play voice note", tint = contentColor)
+                            Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = contentColor)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = formatDuration(message.voiceDurationSec ?: 1L),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = contentColor
+                            )
+                        }
+                    } else if (message.text.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = message.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = contentColor
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier
                             .align(Alignment.End)
                             .padding(top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onToggleReactionPicker)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("react_message_${message.id}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AddReaction,
+                                contentDescription = stringResource(R.string.chat_add_reaction),
+                                tint = if (showReactionPicker) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    contentColor.copy(alpha = 0.65f)
+                                },
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                         if (copyableText.isNotEmpty()) {
                             Row(
                                 modifier = Modifier
@@ -792,6 +928,74 @@ private fun MessageBubble(
                     }
                 }
             }
+        }
+
+        if (reactionSummaries.isNotEmpty()) {
+            FlowRow(
+                modifier = Modifier
+                    .padding(top = 4.dp, start = if (isMine) 24.dp else 40.dp, end = if (isMine) 4.dp else 16.dp)
+                    .testTag("reaction_chips_${message.id}"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                reactionSummaries.forEach { summary ->
+                    ReactionChip(
+                        messageId = message.id,
+                        summary = summary,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectReaction(summary.emoji)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReactionChip(
+    messageId: String,
+    summary: MessageReactionSummary,
+    onClick: () -> Unit
+) {
+    val toggleCd = stringResource(R.string.chat_toggle_reaction_cd, summary.emoji, summary.count)
+    val chipIndex = CHAT_REACTION_EMOJIS.indexOf(summary.emoji).coerceAtLeast(0)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = if (summary.reactedByMe) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (summary.reactedByMe) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        modifier = Modifier
+            .semantics { contentDescription = toggleCd }
+            .testTag("reaction_chip_${messageId}_$chipIndex")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(text = summary.emoji, fontSize = 13.sp)
+            Text(
+                text = summary.count.toString(),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = if (summary.reactedByMe) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
         }
     }
 }

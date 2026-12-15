@@ -597,6 +597,8 @@ class PulseCastViewModel(
         thumbnailBase64: String?,
         visibility: String,
         durationSec: Long,
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null,
         onComplete: () -> Unit = {}
     ) {
         if (title.isBlank()) {
@@ -634,6 +636,8 @@ class PulseCastViewModel(
                 thumbnailBase64 = thumbnailBase64,
                 visibility = visibility,
                 durationSec = durationSec,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume,
                 onStageChange = { stage ->
                     _videoUploadState.value = when (stage) {
                         is VideoUploadStage.UploadingMedia -> VideoUploadUiState.Uploading(stage.progress)
@@ -668,6 +672,8 @@ class PulseCastViewModel(
         thumbnailBase64: String?,
         visibility: String,
         durationSec: Long,
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null,
         onComplete: () -> Unit = {}
     ) {
         if (title.isBlank()) {
@@ -685,12 +691,72 @@ class PulseCastViewModel(
                 coverKey = coverKey,
                 thumbnailBase64 = thumbnailBase64,
                 visibility = visibility,
-                durationSec = durationSec
+                durationSec = durationSec,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume
             ).onSuccess {
                 _snackbarEvents.tryEmit("Video published to PulseCast")
                 onComplete()
             }.onFailure {
                 _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to publish video")
+            }
+        }
+    }
+
+    fun updateVideoBackgroundMusic(
+        videoId: String,
+        backgroundTrackId: String?,
+        backgroundTrackVolume: Int?
+    ) {
+        if (videoId.isBlank()) return
+        viewModelScope.launch {
+            repository.updateVideoBackgroundMusic(
+                videoId = videoId,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume
+            ).onSuccess {
+                _snackbarEvents.tryEmit("Background music updated")
+            }.onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Could not update background music")
+            }
+        }
+    }
+
+    fun updateCallSessionBackgroundMusic(
+        callId: String,
+        backgroundTrackId: String?,
+        backgroundTrackVolume: Int?
+    ) {
+        if (callId.isBlank()) return
+        viewModelScope.launch {
+            repository.updateCallSessionBackgroundMusic(
+                callId = callId,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume
+            ).onSuccess {
+                _snackbarEvents.tryEmit("Live stream background music updated")
+            }.onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Could not update stream music")
+            }
+        }
+    }
+
+    fun startLiveStreamSession(
+        callType: String = "video",
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null
+    ) {
+        viewModelScope.launch {
+            repository.createCallSession(
+                uid = currentUserId,
+                hostName = currentUserName,
+                callType = callType,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume
+            ).onSuccess { session ->
+                _activeCallId.value = session.roomCode
+            }.onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Unable to start live stream")
             }
         }
     }
@@ -809,6 +875,20 @@ class PulseCastViewModel(
         recordRecentActivity()
         viewModelScope.launch {
             repository.markUnreadMessagesRead(chatId, currentUserId, messages)
+        }
+    }
+
+    fun toggleMessageReaction(chatId: String, messageId: String, emoji: String) {
+        recordRecentActivity()
+        viewModelScope.launch {
+            repository.toggleMessageReaction(
+                chatId = chatId,
+                messageId = messageId,
+                uid = currentUserId,
+                emoji = emoji
+            ).onFailure {
+                _snackbarEvents.tryEmit(it.localizedMessage ?: "Failed to update reaction")
+            }
         }
     }
 

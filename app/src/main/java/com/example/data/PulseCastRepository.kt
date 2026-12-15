@@ -9,6 +9,8 @@ import com.example.media.MAX_FIRESTORE_VIDEO_BYTES
 import com.example.media.VideoFileUploader
 import com.example.media.VideoTooLargeForFirestoreException
 import com.example.media.VideoUploadOutcome
+import com.example.media.clampBackgroundMusicVolume
+import com.example.media.resolveBackgroundMusicTrack
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
@@ -335,6 +337,8 @@ class PulseCastRepository(
         thumbnailBase64: String?,
         visibility: String,
         durationSec: Long,
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null,
         onStageChange: (VideoUploadStage) -> Unit = {},
         onCloudFallbackUsed: () -> Unit = {}
     ): Result<String> = runCatching {
@@ -401,7 +405,9 @@ class PulseCastRepository(
                 coverKey = coverKey,
                 thumbnailBase64 = thumbnailBase64,
                 visibility = "private",
-                durationSec = durationSec
+                durationSec = durationSec,
+                backgroundTrackId = backgroundTrackId,
+                backgroundTrackVolume = backgroundTrackVolume
             )
             var createdParentDoc = false
             try {
@@ -463,7 +469,9 @@ class PulseCastRepository(
             coverKey = coverKey,
             thumbnailBase64 = thumbnailBase64,
             visibility = visibility,
-            durationSec = durationSec
+            durationSec = durationSec,
+            backgroundTrackId = backgroundTrackId,
+            backgroundTrackVolume = backgroundTrackVolume
         )
         try {
             docRef.set(payload).await()
@@ -489,7 +497,9 @@ class PulseCastRepository(
         coverKey: String?,
         thumbnailBase64: String?,
         visibility: String,
-        durationSec: Long
+        durationSec: Long,
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null
     ): Result<String> = runCatching {
         val docRef = db.collection("videos").document()
         val payload = buildVideoPayload(
@@ -502,7 +512,9 @@ class PulseCastRepository(
             coverKey = coverKey,
             thumbnailBase64 = thumbnailBase64,
             visibility = visibility,
-            durationSec = durationSec
+            durationSec = durationSec,
+            backgroundTrackId = backgroundTrackId,
+            backgroundTrackVolume = backgroundTrackVolume
         )
         try {
             docRef.set(payload).await()
@@ -525,23 +537,53 @@ class PulseCastRepository(
         coverKey: String?,
         thumbnailBase64: String?,
         visibility: String,
-        durationSec: Long
-    ): Map<String, Any> = mapOf(
-        "authorId" to uid,
-        "authorName" to authorName.trim().ifBlank { "Creator" }.take(60),
-        "title" to title.trim().take(120),
-        "description" to description?.trim()?.takeIf { it.isNotEmpty() }?.take(1000),
-        "category" to category,
-        "videoUri" to videoUri?.trim()?.takeIf { it.isNotEmpty() }?.take(2000),
-        "coverKey" to coverKey?.trim()?.takeIf { it.isNotEmpty() }?.take(64),
-        "thumbnailBase64" to thumbnailBase64?.takeIf { it.isNotEmpty() && it.length <= 250000 },
-        "visibility" to visibility,
-        "likesCount" to 0L,
-        "commentsCount" to 0L,
-        "durationSec" to durationSec.coerceIn(0L, 36000L),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
-    ).filterValues { it != null }.mapValues { it.value!! }
+        durationSec: Long,
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null
+    ): Map<String, Any> {
+        val cleanTrackId = resolveBackgroundMusicTrack(backgroundTrackId)?.id
+        return mapOf(
+            "authorId" to uid,
+            "authorName" to authorName.trim().ifBlank { "Creator" }.take(60),
+            "title" to title.trim().take(120),
+            "description" to description?.trim()?.takeIf { it.isNotEmpty() }?.take(1000),
+            "category" to category,
+            "videoUri" to videoUri?.trim()?.takeIf { it.isNotEmpty() }?.take(2000),
+            "coverKey" to coverKey?.trim()?.takeIf { it.isNotEmpty() }?.take(64),
+            "thumbnailBase64" to thumbnailBase64?.takeIf { it.isNotEmpty() && it.length <= 250000 },
+            "visibility" to visibility,
+            "backgroundTrackId" to cleanTrackId,
+            "backgroundTrackVolume" to if (cleanTrackId != null) clampBackgroundMusicVolume(backgroundTrackVolume) else null,
+            "likesCount" to 0L,
+            "commentsCount" to 0L,
+            "durationSec" to durationSec.coerceIn(0L, 36000L),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        ).filterValues { it != null }.mapValues { it.value!! }
+    }
+
+    suspend fun updateVideoBackgroundMusic(
+        videoId: String,
+        backgroundTrackId: String?,
+        backgroundTrackVolume: Int?
+    ): Result<Unit> = runCatching {
+        require(videoId.isNotBlank()) { "Video ID must not be blank." }
+        val docRef = db.collection("videos").document(videoId)
+        val cleanTrackId = resolveBackgroundMusicTrack(backgroundTrackId)?.id
+        val updates = mapOf<String, Any?>(
+            "backgroundTrackId" to cleanTrackId,
+            "backgroundTrackVolume" to if (cleanTrackId != null) clampBackgroundMusicVolume(backgroundTrackVolume) else null,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            docRef.update(updates).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
 
     suspend fun syncLocalVideoToCloud(
         video: PublishedVideo,
@@ -1037,6 +1079,40 @@ class PulseCastRepository(
         }
     }
 
+    suspend fun toggleMessageReaction(
+        chatId: String,
+        messageId: String,
+        uid: String,
+        emoji: String
+    ): Result<Unit> = runCatching {
+        val cleanChatId = chatId.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanUid = uid.trim()
+        require(cleanChatId.isNotBlank()) { "Chat ID must not be blank." }
+        require(cleanMessageId.isNotBlank()) { "Message ID must not be blank." }
+        require(cleanUid.isNotBlank()) { "User ID must not be blank." }
+        require(emoji in CHAT_REACTION_EMOJIS) { "Unsupported reaction emoji." }
+
+        val msgRef = db.collection("chats").document(cleanChatId)
+            .collection("messages").document(cleanMessageId)
+
+        try {
+            db.runTransaction { tx ->
+                val snap = tx.get(msgRef)
+                val currentRaw = snap.get("reactions") as? Map<*, *>
+                val normalized = normalizeRawReactionsMap(currentRaw)
+                val updated = toggleReactionInMap(normalized, emoji, cleanUid)
+                tx.update(msgRef, "reactions", updated)
+                null
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, msgRef.path)
+            throw e
+        }
+    }
+
     // --- Audio & Video Calling Module ---
 
     fun observeCallSessions(uid: String): Flow<List<CallSession>> = flow {
@@ -1064,7 +1140,9 @@ class PulseCastRepository(
         callType: String,
         customRoomCode: String? = null,
         invitedParticipantIds: List<String> = emptyList(),
-        invitedParticipantNames: List<String> = emptyList()
+        invitedParticipantNames: List<String> = emptyList(),
+        backgroundTrackId: String? = null,
+        backgroundTrackVolume: Int? = null
     ): Result<CallSession> = runCatching {
         val code = (customRoomCode?.trim()?.uppercase()?.replace(Regex("[^A-Z0-9\\-]"), "")
             ?.takeIf { it.length in 4..32 })
@@ -1077,18 +1155,24 @@ class PulseCastRepository(
         val mergedNames = (listOf(cleanHostName) + invitedParticipantNames.map { it.trim() }.filter { it.isNotEmpty() })
             .distinct()
             .take(12)
-        val payload = mapOf(
-            "hostId" to uid,
-            "hostName" to cleanHostName,
-            "roomCode" to code,
-            "callType" to callType,
-            "status" to "ringing",
-            "participantIds" to mergedIds,
-            "participantNames" to mergedNames,
-            "durationSec" to 0L,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
+        val cleanTrackId = resolveBackgroundMusicTrack(backgroundTrackId)?.id
+        val clampedVolume = if (cleanTrackId != null) clampBackgroundMusicVolume(backgroundTrackVolume) else null
+        val payload = buildMap<String, Any> {
+            put("hostId", uid)
+            put("hostName", cleanHostName)
+            put("roomCode", code)
+            put("callType", callType)
+            put("status", "ringing")
+            put("participantIds", mergedIds)
+            put("participantNames", mergedNames)
+            put("durationSec", 0L)
+            if (cleanTrackId != null) {
+                put("backgroundTrackId", cleanTrackId)
+                put("backgroundTrackVolume", clampedVolume!!)
+            }
+            put("createdAt", FieldValue.serverTimestamp())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
         try {
             docRef.set(payload).await()
             CallSession(
@@ -1100,12 +1184,37 @@ class PulseCastRepository(
                 status = "ringing",
                 participantIds = mergedIds,
                 participantNames = mergedNames,
-                durationSec = 0L
+                durationSec = 0L,
+                backgroundTrackId = cleanTrackId,
+                backgroundTrackVolume = clampedVolume
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            throw e
+        }
+    }
+
+    suspend fun updateCallSessionBackgroundMusic(
+        callId: String,
+        backgroundTrackId: String?,
+        backgroundTrackVolume: Int?
+    ): Result<Unit> = runCatching {
+        require(callId.isNotBlank()) { "Call ID must not be blank." }
+        val docRef = db.collection("call_sessions").document(callId)
+        val cleanTrackId = resolveBackgroundMusicTrack(backgroundTrackId)?.id
+        val updates = mapOf<String, Any?>(
+            "backgroundTrackId" to cleanTrackId,
+            "backgroundTrackVolume" to if (cleanTrackId != null) clampBackgroundMusicVolume(backgroundTrackVolume) else null,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            docRef.update(updates).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             throw e
         }
     }

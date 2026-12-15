@@ -390,6 +390,82 @@ test("Chats & messages: participant isolation enforced", async () => {
   );
 });
 
+test("Chat message emoji reactions: participant toggle & anti-spoofing enforced", async () => {
+  const aliceDb = getDb(testEnv.authenticatedContext(ALICE_UID));
+  const bobDb = getDb(testEnv.authenticatedContext(BOB_UID));
+  const charlieDb = getDb(testEnv.authenticatedContext(CHARLIE_UID));
+  const now = new Date(Date.now() - 1000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc("chat_react").set({
+      title: "Alice & Bob",
+      isGroup: false,
+      participantIds: [ALICE_UID, BOB_UID],
+      participantNames: ["Alice", "Bob"],
+      createdBy: ALICE_UID,
+      lastMessageText: "Hey!",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Creating a message pre-seeded with reactions must fail
+  await assertFails(
+    aliceDb.collection("chats").doc("chat_react").collection("messages").doc("msg_prefilled").set({
+      chatId: "chat_react",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      messageType: "text",
+      text: "Hello",
+      reactions: { "👍": [BOB_UID] },
+      participantIds: [ALICE_UID, BOB_UID],
+      isRead: false,
+      createdAt: now,
+    })
+  );
+
+  const aliceMsgRef = aliceDb.collection("chats").doc("chat_react").collection("messages").doc("msg_1");
+  const bobMsgRef = bobDb.collection("chats").doc("chat_react").collection("messages").doc("msg_1");
+  const charlieMsgRef = charlieDb.collection("chats").doc("chat_react").collection("messages").doc("msg_1");
+
+  await assertSucceeds(
+    aliceMsgRef.set({
+      chatId: "chat_react",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      messageType: "text",
+      text: "Ready to record?",
+      participantIds: [ALICE_UID, BOB_UID],
+      isRead: false,
+      createdAt: now,
+    })
+  );
+
+  // Bob adds ❤️ reaction, then Alice adds ❤️ alongside Bob and also adds 🔥
+  await assertSucceeds(bobMsgRef.update({ reactions: { "❤️": [BOB_UID] } }));
+  await assertSucceeds(
+    aliceMsgRef.update({ reactions: { "❤️": [BOB_UID, ALICE_UID], "🔥": [ALICE_UID] } })
+  );
+
+  // Bob removes his own ❤️ while preserving Alice's reactions
+  await assertSucceeds(
+    bobMsgRef.update({ reactions: { "❤️": [ALICE_UID], "🔥": [ALICE_UID] } })
+  );
+
+  // Spoofing another UID, removing another user's reaction, or using unsupported emoji fails
+  await assertFails(
+    bobMsgRef.update({ reactions: { "❤️": [ALICE_UID], "🔥": [ALICE_UID], "👍": [ALICE_UID] } })
+  );
+  await assertFails(bobMsgRef.update({ reactions: { "🔥": [ALICE_UID] } }));
+  await assertFails(bobMsgRef.update({ reactions: { "❤️": [ALICE_UID], "🔥": [ALICE_UID], "💣": [BOB_UID] } }));
+  await assertFails(charlieMsgRef.update({ reactions: { "👍": [CHARLIE_UID] } }));
+
+  // Alice removes both of her reactions back to empty map
+  await assertSucceeds(aliceMsgRef.update({ reactions: {} }));
+});
+
 test("Call sessions: join active room succeeds, terminal ended lock prevents further edits", async () => {
   const aliceDb = getDb(testEnv.authenticatedContext(ALICE_UID));
   const bobDb = getDb(testEnv.authenticatedContext(BOB_UID));
@@ -741,6 +817,156 @@ test("Public shared video links & app_config/public RBAC", async () => {
   );
   await assertSucceeds(aliceDb.collection("app_config").doc("public").get());
   await assertFails(unauthDb.collection("app_config").doc("public").get());
+});
+
+test("Background music metadata: videos and live call sessions validate track and volume bounds", async () => {
+  const aliceDb = getDb(testEnv.authenticatedContext(ALICE_UID));
+  const bobDb = getDb(testEnv.authenticatedContext(BOB_UID));
+  const charlieDb = getDb(testEnv.authenticatedContext(CHARLIE_UID));
+  const now = new Date(Date.now() - 1000);
+
+  // Alice creates a public video with a valid background music track & mix volume
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("vid_bgm_ok").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      title: "Studio Beat Demo",
+      category: "Studio",
+      visibility: "public",
+      backgroundTrackId: "lofi_studio",
+      backgroundTrackVolume: 42,
+      likesCount: 0,
+      commentsCount: 0,
+      durationSec: 45,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Out-of-bounds volume (> 100) or oversized track ID (> 64 chars) rejected on video create
+  await assertFails(
+    aliceDb.collection("videos").doc("vid_bgm_bad_vol").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      title: "Bad Volume",
+      category: "Studio",
+      visibility: "public",
+      backgroundTrackId: "lofi_studio",
+      backgroundTrackVolume: 120,
+      likesCount: 0,
+      commentsCount: 0,
+      durationSec: 45,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("videos").doc("vid_bgm_bad_id").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      title: "Bad Track ID",
+      category: "Studio",
+      visibility: "public",
+      backgroundTrackId: "x".repeat(65),
+      backgroundTrackVolume: 35,
+      likesCount: 0,
+      commentsCount: 0,
+      durationSec: 45,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner updates background music track; non-owner Bob is rejected
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("vid_bgm_ok").update({
+      backgroundTrackId: "synthwave_pulse",
+      backgroundTrackVolume: 65,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("vid_bgm_ok").update({
+      backgroundTrackId: null,
+      backgroundTrackVolume: null,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+  await assertFails(
+    bobDb.collection("videos").doc("vid_bgm_ok").update({
+      backgroundTrackId: "ambient_pad",
+      backgroundTrackVolume: 50,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Alice starts a live call session with background music
+  await assertSucceeds(
+    aliceDb.collection("call_sessions").doc("PULSE-BGM1").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      roomCode: "PULSE-BGM1",
+      callType: "video",
+      status: "ringing",
+      participantIds: [ALICE_UID, BOB_UID],
+      participantNames: ["Alice", "Bob"],
+      backgroundTrackId: "ambient_pad",
+      backgroundTrackVolume: 30,
+      durationSec: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invalid call session music volume rejected
+  await assertFails(
+    aliceDb.collection("call_sessions").doc("PULSE-BGM2").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      roomCode: "PULSE-BGM2",
+      callType: "video",
+      status: "ringing",
+      participantIds: [ALICE_UID],
+      participantNames: ["Alice"],
+      backgroundTrackId: "ambient_pad",
+      backgroundTrackVolume: -5,
+      durationSec: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Active participant Bob can update background music while non-participant Charlie is denied
+  await assertSucceeds(
+    bobDb.collection("call_sessions").doc("PULSE-BGM1").update({
+      backgroundTrackId: "upbeat_vlog",
+      backgroundTrackVolume: 55,
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("call_sessions").doc("PULSE-BGM1").update({
+      backgroundTrackId: "lofi_studio",
+      backgroundTrackVolume: 40,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // After call ends, updating background music is locked
+  await assertSucceeds(
+    aliceDb.collection("call_sessions").doc("PULSE-BGM1").update({
+      status: "ended",
+      durationSec: 60,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("call_sessions").doc("PULSE-BGM1").update({
+      backgroundTrackId: "podcast_groove",
+      backgroundTrackVolume: 40,
+      updatedAt: new Date(),
+    })
+  );
 });
 
 

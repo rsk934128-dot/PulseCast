@@ -7,6 +7,7 @@ import {
   increment,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -17,20 +18,21 @@ import {
 } from "firebase/firestore";
 import { deleteObject, getDownloadURL, getStorage, ref, uploadBytesResumable, type FirebaseStorage } from "firebase/storage";
 import { db, firebaseApp, firebaseWebConfig, storage } from "./firebase";
-import type {
-  AdminRecord,
-  CallSession,
-  CallSignal,
-  ChatMessage,
-  ChatThread,
-  CreatorProfile,
-  PublicAppConfig,
-  PublishedVideo,
-  RegisteredDevice,
-  RemoteDeviceSession,
-  RemoteDeviceSignal,
-  UserAccount,
-  VideoComment
+import {
+  CHAT_REACTION_EMOJIS,
+  type AdminRecord,
+  type CallSession,
+  type CallSignal,
+  type ChatMessage,
+  type ChatThread,
+  type CreatorProfile,
+  type PublicAppConfig,
+  type PublishedVideo,
+  type RegisteredDevice,
+  type RemoteDeviceSession,
+  type RemoteDeviceSignal,
+  type UserAccount,
+  type VideoComment
 } from "./types";
 
 function requireDb() {
@@ -753,6 +755,8 @@ export async function uploadAndPublishVideo(params: {
   thumbnailBase64?: string | null;
   visibility: "public" | "private";
   durationSec: number;
+  backgroundTrackId?: string | null;
+  backgroundTrackVolume?: number | null;
   onProgress?: (stage: "uploading" | "saving", progress: number) => void;
 }): Promise<string> {
   const firestore = requireDb();
@@ -867,6 +871,15 @@ export async function uploadAndPublishVideo(params: {
   if (params.thumbnailBase64 && params.thumbnailBase64.length <= 250000) {
     basePayload.thumbnailBase64 = params.thumbnailBase64;
   }
+  const cleanBgTrack = params.backgroundTrackId?.trim();
+  if (cleanBgTrack && cleanBgTrack !== "none") {
+    basePayload.backgroundTrackId = cleanBgTrack.slice(0, 64);
+    const safeVol =
+      typeof params.backgroundTrackVolume === "number" && Number.isFinite(params.backgroundTrackVolume)
+        ? Math.min(100, Math.max(0, Math.round(params.backgroundTrackVolume)))
+        : 35;
+    basePayload.backgroundTrackVolume = safeVol;
+  }
 
   if (fallbackMediaFile && resolvedVideoUri) {
     let createdParentDoc = false;
@@ -935,6 +948,26 @@ export async function uploadAndPublishVideo(params: {
     }
     throw err;
   }
+}
+
+export async function updateVideoBackgroundMusic(
+  videoId: string,
+  backgroundTrackId: string | null,
+  backgroundTrackVolume?: number | null
+): Promise<void> {
+  const firestore = requireDb();
+  const docRef = doc(firestore, "videos", videoId);
+  const cleanTrack = backgroundTrackId?.trim();
+  const hasTrack = Boolean(cleanTrack && cleanTrack !== "none");
+  const safeVol =
+    typeof backgroundTrackVolume === "number" && Number.isFinite(backgroundTrackVolume)
+      ? Math.min(100, Math.max(0, Math.round(backgroundTrackVolume)))
+      : 35;
+  await updateDoc(docRef, {
+    backgroundTrackId: hasTrack ? cleanTrack!.slice(0, 64) : null,
+    backgroundTrackVolume: hasTrack ? safeVol : null,
+    updatedAt: serverTimestamp()
+  });
 }
 
 export async function deleteVideo(videoId: string, videoUri?: string | null): Promise<void> {
@@ -1173,6 +1206,61 @@ export async function sendMessage(params: {
   await batch.commit();
 }
 
+export async function toggleMessageReaction(params: {
+  chatId: string;
+  messageId: string;
+  uid: string;
+  emoji: string;
+}): Promise<void> {
+  const firestore = requireDb();
+  const chatId = params.chatId.trim();
+  const messageId = params.messageId.trim();
+  const uid = params.uid.trim();
+  const emoji = params.emoji;
+  if (!chatId || !messageId || !uid) {
+    throw new Error("Invalid chat message reference.");
+  }
+  if (!(CHAT_REACTION_EMOJIS as readonly string[]).includes(emoji)) {
+    throw new Error("Unsupported reaction emoji.");
+  }
+
+  const msgRef = doc(firestore, "chats", chatId, "messages", messageId);
+  await runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(msgRef);
+    if (!snap.exists()) {
+      throw new Error("Message no longer exists.");
+    }
+    const raw = snap.data()?.reactions as Record<string, unknown> | undefined;
+    const nextReactions: Record<string, string[]> = {};
+    if (raw && typeof raw === "object") {
+      for (const allowedEmoji of CHAT_REACTION_EMOJIS) {
+        const list = raw[allowedEmoji];
+        if (Array.isArray(list)) {
+          const clean = Array.from(
+            new Set(list.filter((v): v is string => typeof v === "string" && v.trim().length > 0))
+          ).slice(0, 20);
+          if (clean.length > 0) {
+            nextReactions[allowedEmoji] = clean;
+          }
+        }
+      }
+    }
+
+    const currentList = nextReactions[emoji] || [];
+    const nextList = currentList.includes(uid)
+      ? currentList.filter((id) => id !== uid)
+      : Array.from(new Set([...currentList, uid])).slice(0, 20);
+
+    if (nextList.length === 0) {
+      delete nextReactions[emoji];
+    } else {
+      nextReactions[emoji] = nextList;
+    }
+
+    tx.update(msgRef, { reactions: nextReactions });
+  });
+}
+
 // --- Audio & Video Calling ---
 
 export function observeCallSessions(
@@ -1202,7 +1290,9 @@ export async function createCallSession(
   hostName: string,
   callType: "audio" | "video" | "group",
   invitedParticipantIds: string[] = [],
-  invitedParticipantNames: string[] = []
+  invitedParticipantNames: string[] = [],
+  backgroundTrackId?: string | null,
+  backgroundTrackVolume?: number | null
 ): Promise<CallSession> {
   const firestore = requireDb();
   const suffix = Math.random().toString(36).substring(2, 6).toUpperCase();
@@ -1214,7 +1304,14 @@ export async function createCallSession(
   const mergedNames = Array.from(
     new Set([cleanName, ...invitedParticipantNames.map((n) => n.trim()).filter(Boolean)])
   ).slice(0, 12);
-  await setDoc(doc(firestore, "call_sessions", code), {
+  const cleanTrack = backgroundTrackId?.trim();
+  const hasTrack = Boolean(cleanTrack && cleanTrack !== "none");
+  const safeVol =
+    typeof backgroundTrackVolume === "number" && Number.isFinite(backgroundTrackVolume)
+      ? Math.min(100, Math.max(0, Math.round(backgroundTrackVolume)))
+      : 35;
+
+  const payload: Record<string, unknown> = {
     hostId: uid,
     hostName: cleanName,
     roomCode: code,
@@ -1225,7 +1322,13 @@ export async function createCallSession(
     durationSec: 0,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
-  });
+  };
+  if (hasTrack) {
+    payload.backgroundTrackId = cleanTrack!.slice(0, 64);
+    payload.backgroundTrackVolume = safeVol;
+  }
+
+  await setDoc(doc(firestore, "call_sessions", code), payload);
   return {
     id: code,
     hostId: uid,
@@ -1235,8 +1338,29 @@ export async function createCallSession(
     status: "ringing",
     participantIds: mergedIds,
     participantNames: mergedNames,
+    backgroundTrackId: hasTrack ? cleanTrack!.slice(0, 64) : null,
+    backgroundTrackVolume: hasTrack ? safeVol : null,
     durationSec: 0
   };
+}
+
+export async function updateCallSessionBackgroundMusic(
+  callId: string,
+  backgroundTrackId: string | null,
+  backgroundTrackVolume?: number | null
+): Promise<void> {
+  const firestore = requireDb();
+  const cleanTrack = backgroundTrackId?.trim();
+  const hasTrack = Boolean(cleanTrack && cleanTrack !== "none");
+  const safeVol =
+    typeof backgroundTrackVolume === "number" && Number.isFinite(backgroundTrackVolume)
+      ? Math.min(100, Math.max(0, Math.round(backgroundTrackVolume)))
+      : 35;
+  await updateDoc(doc(firestore, "call_sessions", callId), {
+    backgroundTrackId: hasTrack ? cleanTrack!.slice(0, 64) : null,
+    backgroundTrackVolume: hasTrack ? safeVol : null,
+    updatedAt: serverTimestamp()
+  });
 }
 
 export async function joinCallSession(

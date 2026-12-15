@@ -223,7 +223,7 @@ fun ChatListScreen(
                                 }
                             }
 
-                            val filteredThreads = remember(allThreads, normalizedQuery, activeFilter) {
+                            val filteredThreads = remember(allThreads, creatorsById, normalizedQuery, activeFilter) {
                                 allThreads.filter { thread ->
                                     val matchesFilter = when (activeFilter) {
                                         ChatListFilter.ALL -> true
@@ -231,13 +231,7 @@ fun ChatListScreen(
                                         ChatListFilter.GROUPS -> thread.isGroup
                                         ChatListFilter.PEOPLE -> false
                                     }
-                                    val matchesQuery = normalizedQuery.isEmpty() ||
-                                        thread.title.lowercase().contains(normalizedQuery) ||
-                                        thread.lastMessageText.lowercase().contains(normalizedQuery) ||
-                                        (thread.participantNames?.any {
-                                            it.lowercase().contains(normalizedQuery)
-                                        } == true)
-                                    matchesFilter && matchesQuery
+                                    matchesFilter && matchesThreadSearchQuery(thread, normalizedQuery, creatorsById)
                                 }
                             }
 
@@ -577,5 +571,27 @@ internal fun formatChatTimestamp(
         diffSec < 86400L -> "${diffSec / 3600L}h"
         diffSec < 172800L -> "Yesterday"
         else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(ts.toDate())
+    }
+}
+
+internal fun matchesThreadSearchQuery(
+    thread: ChatThread,
+    normalizedQuery: String,
+    creatorsById: Map<String, CreatorProfile> = emptyMap()
+): Boolean {
+    val query = normalizedQuery.trim().lowercase(Locale.ROOT)
+    if (query.isEmpty()) return true
+    if (thread.title.lowercase(Locale.ROOT).contains(query)) return true
+    if (thread.lastMessageText.lowercase(Locale.ROOT).contains(query)) return true
+    if (thread.participantNames?.any { it.lowercase(Locale.ROOT).contains(query) } == true) {
+        return true
+    }
+    return thread.participantIds.any { uid ->
+        val profile = creatorsById[uid] ?: return@any false
+        val nameMatch = profile.displayName.lowercase(Locale.ROOT).contains(query)
+        val cleanHandle = profile.handle.trim().lowercase(Locale.ROOT)
+        val handleMatch = cleanHandle.isNotEmpty() &&
+            (cleanHandle.contains(query) || "@$cleanHandle".contains(query))
+        nameMatch || handleMatch
     }
 }

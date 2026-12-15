@@ -24,6 +24,9 @@
     <string name="chat_photo_unavailable">Photo unavailable</string>
     <string name="chat_close_photo">Close photo preview</string>
     <string name="chat_photo_encode_error">Could not process that photo. Try a different image.</string>
+    <string name="chat_add_reaction">React with emoji</string>
+    <string name="chat_toggle_reaction_cd">Toggle %1$s reaction (%2$d)</string>
+    <string name="chat_pick_reaction_cd">React with %1$s</string>
     <string name="video_player_play">Play video</string>
     <string name="video_player_pause">Pause video</string>
     <string name="video_player_replay">Replay video</string>
@@ -137,4 +140,21 @@
     <string name="call_retry_network">Reconnect Call</string>
     <string name="call_cross_network_relay_hint">Cross-network connection is slow. A TURN relay may be needed for mobile data/strict NAT — configure it in Admin Console.</string>
     <string name="admin_tab_network_label">Network &amp; TURN</string>
+    <string name="bg_music_section_title">Background Music</string>
+    <string name="bg_music_none">No Music</string>
+    <string name="bg_music_mix_label">Music Mix %1$d%%</string>
+    <string name="bg_music_preview_start">Preview track</string>
+    <string name="bg_music_preview_stop">Stop preview</string>
+    <string name="bg_music_change_action">Set Music</string>
+    <string name="bg_music_save_action">Save Track</string>
+    <string name="bg_music_cancel_action">Cancel</string>
+    <string name="bg_music_mute">Mute Music</string>
+    <string name="bg_music_unmute">Unmute Music</string>
+    <string name="live_deck_title">Live Stream Sessions</string>
+    <string name="live_deck_subtitle">Add real-time studio background music to active rooms or go live now.</string>
+    <string name="live_deck_go_live">Go Live</string>
+    <string name="live_deck_open_room">Open Room</string>
+    <string name="live_deck_listen">Listen</string>
+    <string name="live_deck_stop">Stop</string>
+    <string name="live_deck_empty">No active live stream rooms right now. Tap Go Live to launch a stream with studio music.</string>
 </resources>

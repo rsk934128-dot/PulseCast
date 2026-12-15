@@ -276,4 +276,59 @@ class MessagingScreenTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("chat_photo_fullscreen_dialog").assertDoesNotExist()
     }
+
+    @Test
+    fun messageEmojiReactions_pickerAndSummaryChipsToggleCorrectly() {
+        val directChat = ChatThread(
+            id = "chat_react_ui",
+            title = "Bob Rivera",
+            isGroup = false,
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice", "Bob Rivera")
+        )
+        val messages = listOf(
+            ChatMessage(
+                id = "msg_react_1",
+                chatId = "chat_react_ui",
+                senderId = "uid_bob",
+                senderName = "Bob Rivera",
+                messageType = "text",
+                text = "Audio sounds crystal clear!",
+                reactions = mapOf("❤️" to listOf("uid_bob")),
+                participantIds = listOf("uid_alice", "uid_bob")
+            )
+        )
+
+        var toggledEmoji: String? = null
+        composeRule.setContent {
+            PulseCastTheme {
+                ChatConversationContent(
+                    chat = directChat,
+                    currentUserId = "uid_alice",
+                    messages = messages,
+                    participantProfiles = emptyMap(),
+                    onBack = {},
+                    onSendText = {},
+                    onPickImage = {},
+                    onToggleVoiceRecord = {},
+                    onPlayVoice = {},
+                    onStartCall = {},
+                    onToggleReaction = { _, emoji -> toggledEmoji = emoji }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Existing reaction chip from Bob renders and is tappable
+        composeRule.onNodeWithTag("reaction_chips_msg_react_1", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("reaction_chip_msg_react_1_1", useUnmergedTree = true).performClick()
+        assertEquals("❤️", toggledEmoji)
+
+        // Opening reaction picker and picking 🔥 (index 6) triggers reaction callback
+        composeRule.onNodeWithTag("react_message_msg_react_1", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reaction_picker_msg_react_1", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("reaction_option_msg_react_1_6", useUnmergedTree = true).performClick()
+        assertEquals("🔥", toggledEmoji)
+    }
 }

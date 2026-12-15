@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
+  AudioLines,
   Check,
   Clock,
   Copy,
   Disc,
   Download,
+  ImagePlus,
   Maximize2,
   Minimize2,
   Mic,
@@ -15,12 +18,16 @@ import {
   PhoneOff,
   Radio,
   RefreshCw,
+  RotateCcw,
   Scan,
+  Sparkles,
   Square,
   Users,
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
+  Waves,
   X
 } from "lucide-react";
 import {
@@ -34,6 +41,34 @@ import { formatDuration } from "../mediaUtils";
 import { callAudio, logAudioIssue, type AudioUiState } from "../callAudio";
 import { useUser } from "../hooks/useUser";
 import { buildIceConfiguration } from "../webrtcConfig";
+import {
+  buildDisplayMediaConstraints,
+  formatScreenShareStatusBadge,
+  isDisplayMediaSupported,
+  resolvePostScreenShareVideoTrack,
+  shouldShowRemoteVideo
+} from "../screenShare";
+import {
+  VIDEO_COLOR_FILTER_OPTIONS,
+  VIRTUAL_BACKGROUND_OPTIONS,
+  createVideoEffectsProcessor,
+  formatVideoEffectsBadge,
+  isCanvasCaptureSupported,
+  isVideoEffectsActive,
+  validateCustomBackgroundFile,
+  type VideoColorFilterId,
+  type VideoEffectsConfig,
+  type VideoEffectsProcessor,
+  type VirtualBackgroundId
+} from "../videoEffects";
+import {
+  DEFAULT_MIC_PROCESSING_SETTINGS,
+  buildMicAudioConstraints,
+  formatMicProcessingStatusBadge,
+  getSupportedAudioProcessingCapabilities,
+  needsAudioTrackConstraintReacquire,
+  type MicAudioProcessingSettings
+} from "../audioProcessing";
 import type { CallSession, CallSignal, CreatorProfile, PublicAppConfig } from "../types";
 import { UserAvatar } from "./UserAvatar";
 
@@ -175,6 +210,21 @@ export function CallsView({
   const [rtcStatus, setRtcStatus] = useState<RtcConnectionStatus>("waiting");
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [shareScreenWithAudio, setShareScreenWithAudio] = useState(true);
+  const [screenAudioActive, setScreenAudioActive] = useState(false);
+  const [isLocalStageSpotlight, setIsLocalStageSpotlight] = useState(false);
+  const [backgroundId, setBackgroundId] = useState<VirtualBackgroundId>("none");
+  const [colorFilterId, setColorFilterId] = useState<VideoColorFilterId>("natural");
+  const [customBackgroundUrl, setCustomBackgroundUrl] = useState<string | null>(null);
+  const [customBackgroundName, setCustomBackgroundName] = useState<string | null>(null);
+  const [showVideoEffectsPanel, setShowVideoEffectsPanel] = useState(false);
+  const [noiseSuppressionEnabled, setNoiseSuppressionEnabled] = useState(
+    DEFAULT_MIC_PROCESSING_SETTINGS.noiseSuppression
+  );
+  const [echoCancellationEnabled, setEchoCancellationEnabled] = useState(
+    DEFAULT_MIC_PROCESSING_SETTINGS.echoCancellation
+  );
+  const [applyingMicProcessing, setApplyingMicProcessing] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [completedRecording, setCompletedRecording] = useState<CallRecordingResult | null>(null);
@@ -183,6 +233,12 @@ export function CallsView({
   const [crossNetworkStalled, setCrossNetworkStalled] = useState(false);
 
   const iceConfig = useMemo(() => buildIceConfiguration(publicAppConfig), [publicAppConfig]);
+  const screenShareSupported = useMemo(() => isDisplayMediaSupported(), []);
+  const videoEffectsSupported = useMemo(() => isCanvasCaptureSupported(), []);
+  const audioProcessingCapabilities = useMemo(
+    () => getSupportedAudioProcessingCapabilities(),
+    []
+  );
 
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -190,6 +246,34 @@ export function CallsView({
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const videoEffectsProcessorRef = useRef<VideoEffectsProcessor | null>(null);
+  const customBgInputRef = useRef<HTMLInputElement | null>(null);
+  const customBgObjectUrlRef = useRef<string | null>(null);
+  const micProcessingRef = useRef<MicAudioProcessingSettings>({
+    ...DEFAULT_MIC_PROCESSING_SETTINGS
+  });
+  micProcessingRef.current = {
+    noiseSuppression: noiseSuppressionEnabled,
+    echoCancellation: echoCancellationEnabled,
+    autoGainControl: DEFAULT_MIC_PROCESSING_SETTINGS.autoGainControl
+  };
+  const videoEffectsConfigRef = useRef<VideoEffectsConfig>({
+    backgroundId: "none",
+    filterId: "natural",
+    customImageUrl: null
+  });
+  videoEffectsConfigRef.current = {
+    backgroundId,
+    filterId: colorFilterId,
+    customImageUrl: customBackgroundUrl
+  };
+  const screenAudioMixRef = useRef<{
+    ctx: AudioContext;
+    micGain: GainNode;
+    screenGain: GainNode;
+    dest: MediaStreamAudioDestinationNode;
+    mixedTrack: MediaStreamTrack;
+  } | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const remoteVideoOnlyStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
@@ -304,8 +388,55 @@ export function CallsView({
     setCompletedRecording(null);
   };
 
+  const teardownScreenAudioMix = () => {
+    const activeMix = screenAudioMixRef.current;
+    if (activeMix) {
+      screenAudioMixRef.current = null;
+      try {
+        activeMix.mixedTrack.stop();
+      } catch {
+        // Ignore
+      }
+      activeMix.ctx.close().catch(() => {});
+    }
+    setScreenAudioActive(false);
+  };
+
+  const getEffectiveOutboundAudio = (): {
+    track: MediaStreamTrack | null;
+    stream: MediaStream | null;
+  } => {
+    const mix = screenAudioMixRef.current;
+    if (mix && mix.mixedTrack.readyState === "live") {
+      return { track: mix.mixedTrack, stream: mix.dest.stream };
+    }
+    const micTrack =
+      localStreamRef.current?.getAudioTracks().find((t) => t.readyState === "live") || null;
+    return { track: micTrack, stream: micTrack ? localStreamRef.current : null };
+  };
+
+  const teardownVideoEffects = () => {
+    if (videoEffectsProcessorRef.current) {
+      videoEffectsProcessorRef.current.dispose();
+      videoEffectsProcessorRef.current = null;
+    }
+  };
+
+  const getEffectiveLocalCameraTrack = (cameraOffOverride = cameraOff): MediaStreamTrack | null => {
+    if (cameraOffOverride || activeCallRef.current?.callType === "audio") {
+      return null;
+    }
+    const processedTrack = videoEffectsProcessorRef.current?.track;
+    if (processedTrack && processedTrack.readyState === "live") {
+      return processedTrack;
+    }
+    return localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live") || null;
+  };
+
   const cleanupWebRtc = () => {
     stopActiveRecording(true);
+    teardownScreenAudioMix();
+    teardownVideoEffects();
 
     disconnectedTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
     disconnectedTimersRef.current.clear();
@@ -351,6 +482,9 @@ export function CallsView({
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     setIsScreenSharing(false);
+    setScreenAudioActive(false);
+    setIsLocalStageSpotlight(false);
+    setShowVideoEffectsPanel(false);
     setHasRemoteVideo(false);
     setAudioPlaybackBlocked(false);
     setMediaSettledCallId(null);
@@ -369,9 +503,14 @@ export function CallsView({
   useEffect(() => {
     return () => {
       stopActiveRecording(false);
+      teardownVideoEffects();
       if (completedRecordingUrlRef.current) {
         URL.revokeObjectURL(completedRecordingUrlRef.current);
         completedRecordingUrlRef.current = null;
+      }
+      if (customBgObjectUrlRef.current) {
+        URL.revokeObjectURL(customBgObjectUrlRef.current);
+        customBgObjectUrlRef.current = null;
       }
     };
   }, []);
@@ -437,11 +576,7 @@ export function CallsView({
       return null;
     }
 
-    const audioConstraints: MediaTrackConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true
-    };
+    const audioConstraints = buildMicAudioConstraints(micProcessingRef.current);
 
     if (wantVideo) {
       const videoAttempts: Array<{ constraints: MediaStreamConstraints; label: string }> = [
@@ -543,6 +678,20 @@ export function CallsView({
           track.enabled = wantVideo;
         });
         localStreamRef.current = stream;
+        if (
+          wantVideo &&
+          stream.getVideoTracks().some((t) => t.readyState === "live") &&
+          isVideoEffectsActive(videoEffectsConfigRef.current)
+        ) {
+          const rawCam = stream.getVideoTracks().find((t) => t.readyState === "live");
+          if (rawCam) {
+            teardownVideoEffects();
+            const proc = createVideoEffectsProcessor(rawCam, videoEffectsConfigRef.current);
+            if (proc) {
+              videoEffectsProcessorRef.current = proc;
+            }
+          }
+        }
         if (recordingSessionRef.current) {
           connectAudioTracksToRecorder(recordingSessionRef.current, stream);
         }
@@ -560,6 +709,9 @@ export function CallsView({
 
   const unmuteAudioTracks = () => {
     setMicMuted(false);
+    if (screenAudioMixRef.current) {
+      screenAudioMixRef.current.micGain.gain.value = 1;
+    }
     localStreamRef.current?.getAudioTracks().forEach((track) => {
       track.enabled = true;
     });
@@ -590,9 +742,7 @@ export function CallsView({
     const screenVideoTrack = screenStreamRef.current
       ?.getVideoTracks()
       .find((t) => t.readyState === "live");
-    const camVideoTrack = !cameraOff
-      ? localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live")
-      : undefined;
+    const camVideoTrack = getEffectiveLocalCameraTrack();
     const activeLocalVideoTrack = screenVideoTrack || camVideoTrack || null;
 
     if (localVideoRef.current && activeLocalVideoTrack) {
@@ -611,7 +761,9 @@ export function CallsView({
       remoteStream.getAudioTracks().forEach((track) => {
         track.enabled = true;
       });
-      const liveRemoteVideos = remoteStream.getVideoTracks().filter((t) => t.readyState === "live");
+      const liveRemoteVideos = remoteStream
+        .getVideoTracks()
+        .filter((t) => t.readyState === "live" && !t.muted);
       if (remoteVideoRef.current && liveRemoteVideos.length > 0) {
         let videoOnly = remoteVideoOnlyStreamRef.current;
         const currentIds = videoOnly
@@ -642,7 +794,17 @@ export function CallsView({
           .catch(() => setAudioPlaybackBlocked(true));
       }
     }
-  }, [activeCall?.id, hasRemoteVideo, isScreenSharing, cameraOff, mediaReadyTick, rtcStatus]);
+  }, [
+    activeCall?.id,
+    hasRemoteVideo,
+    isScreenSharing,
+    cameraOff,
+    backgroundId,
+    colorFilterId,
+    customBackgroundUrl,
+    mediaReadyTick,
+    rtcStatus
+  ]);
 
   const handleTapToActivateAudio = async () => {
     setActivatingAudio(true);
@@ -710,18 +872,50 @@ export function CallsView({
       t.enabled = !cameraOff;
     });
 
-    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
-      const senders = pc.getSenders();
-      for (const track of stream.getTracks()) {
-        const matchingSender = senders.find((s) => s.track?.kind === track.kind || (!s.track && s.dtmf !== undefined && track.kind === "audio"));
-        if (matchingSender) {
-          await matchingSender.replaceTrack(track).catch(() => {});
-        } else {
-          pc.addTrack(track, stream);
+    const screenAudioTrack = screenStreamRef.current
+      ?.getAudioTracks()
+      .find((t) => t.readyState === "live");
+    if (screenAudioMixRef.current && screenAudioTrack) {
+      const rebuiltMix = await createScreenAudioMix(screenAudioTrack);
+      if (rebuiltMix) {
+        await replaceOrAddOutboundAudioTrack(rebuiltMix.track, rebuiltMix.stream);
+      }
+    } else {
+      const newMicTrack = stream.getAudioTracks().find((t) => t.readyState === "live") || null;
+      await replaceOrAddOutboundAudioTrack(newMicTrack, stream);
+    }
+
+    if (!isScreenSharingRef.current) {
+      teardownVideoEffects();
+      const rawCamTrack = stream.getVideoTracks().find((t) => t.readyState === "live") || null;
+      let outboundVideoTrack: MediaStreamTrack | null = rawCamTrack;
+      let outboundVideoStream: MediaStream | null = rawCamTrack ? stream : null;
+      if (
+        rawCamTrack &&
+        !cameraOff &&
+        activeCall.callType !== "audio" &&
+        isVideoEffectsActive(videoEffectsConfigRef.current)
+      ) {
+        const proc = createVideoEffectsProcessor(rawCamTrack, videoEffectsConfigRef.current);
+        if (proc) {
+          videoEffectsProcessorRef.current = proc;
+          outboundVideoTrack = proc.track;
+          outboundVideoStream = proc.stream;
         }
       }
-      if (activeCall.status === "active") {
-        await sendOfferWithQueue(peerId, pc, activeCall.roomCode);
+      if (outboundVideoTrack && outboundVideoStream) {
+        for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+          const senders = pc.getSenders();
+          const matchingSender = senders.find((s) => s.track?.kind === "video");
+          if (matchingSender) {
+            await matchingSender.replaceTrack(outboundVideoTrack).catch(() => {});
+          } else {
+            pc.addTrack(outboundVideoTrack, outboundVideoStream);
+          }
+          if (activeCall.status === "active") {
+            await sendOfferWithQueue(peerId, pc, activeCall.roomCode);
+          }
+        }
       }
     }
 
@@ -743,18 +937,11 @@ export function CallsView({
   }, [activeCall?.roomCode, activeCall?.status, uid]);
 
   const syncRemoteVideoPresence = () => {
-    const hasIncomingVideoTransceiver = Array.from(peerConnectionsRef.current.values()).some((conn) =>
-      conn.getTransceivers().some((t) => {
-        const track = t.receiver?.track;
-        if (!track || track.kind !== "video" || track.readyState !== "live") return false;
-        const dir = t.currentDirection || t.direction;
-        return dir !== "inactive" && dir !== "sendonly";
-      })
+    const transceivers = Array.from(peerConnectionsRef.current.values()).flatMap((conn) =>
+      conn.getTransceivers()
     );
-    const hasLiveTrack = Boolean(
-      remoteStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")
-    );
-    setHasRemoteVideo(hasIncomingVideoTransceiver || hasLiveTrack);
+    const remoteVideos = remoteStreamRef.current?.getVideoTracks() || [];
+    setHasRemoteVideo(shouldShowRemoteVideo(remoteVideos, transceivers));
   };
 
   const sendOfferWithQueue = async (
@@ -835,23 +1022,27 @@ export function CallsView({
     const screenVideoTrack = screenStreamRef.current
       ?.getVideoTracks()
       .find((t) => t.readyState === "live");
+    const outboundAudio = getEffectiveOutboundAudio();
 
     let addedAudio = false;
     let addedVideo = false;
-    if (stream) {
-      stream.getAudioTracks().forEach((track) => {
-        pc.addTrack(track, stream);
-        addedAudio = true;
-      });
+    if (outboundAudio.track && outboundAudio.stream) {
+      pc.addTrack(outboundAudio.track, outboundAudio.stream);
+      addedAudio = true;
     }
     if (screenVideoTrack && screenStreamRef.current) {
       pc.addTrack(screenVideoTrack, screenStreamRef.current);
       addedVideo = true;
-    } else if (stream) {
-      stream.getVideoTracks().forEach((track) => {
-        pc.addTrack(track, stream);
+    } else {
+      const effectiveCamTrack = getEffectiveLocalCameraTrack();
+      const effectiveCamStream =
+        effectiveCamTrack && videoEffectsProcessorRef.current?.track === effectiveCamTrack
+          ? videoEffectsProcessorRef.current.stream
+          : stream;
+      if (effectiveCamTrack && effectiveCamStream) {
+        pc.addTrack(effectiveCamTrack, effectiveCamStream);
         addedVideo = true;
-      });
+      }
     }
 
     try {
@@ -956,24 +1147,32 @@ export function CallsView({
       }
       if (event.track.kind === "video") {
         event.track.onunmute = () => {
-          setHasRemoteVideo(true);
+          syncRemoteVideoPresence();
+          setMediaReadyTick((t) => t + 1);
+        };
+        event.track.onmute = () => {
+          syncRemoteVideoPresence();
           setMediaReadyTick((t) => t + 1);
         };
         event.track.onended = () => {
           syncRemoteVideoPresence();
           setMediaReadyTick((t) => t + 1);
         };
-        setHasRemoteVideo(true);
-      } else if (remoteStream.getVideoTracks().some((t) => t.readyState === "live")) {
-        setHasRemoteVideo(true);
+        syncRemoteVideoPresence();
+      } else {
+        syncRemoteVideoPresence();
       }
-      const liveVideos = remoteStream.getVideoTracks().filter((t) => t.readyState === "live");
+      const liveVideos = remoteStream
+        .getVideoTracks()
+        .filter((t) => t.readyState === "live" && !t.muted);
       if (remoteVideoRef.current && liveVideos.length > 0) {
         const videoOnly = new MediaStream(liveVideos);
         remoteVideoOnlyStreamRef.current = videoOnly;
         remoteVideoRef.current.muted = true;
         remoteVideoRef.current.srcObject = videoOnly;
         remoteVideoRef.current.play().catch(() => {});
+      } else if (remoteVideoRef.current && liveVideos.length === 0) {
+        remoteVideoRef.current.srcObject = null;
       }
       if (remoteAudioRef.current) {
         remoteAudioRef.current.muted = false;
@@ -1166,6 +1365,44 @@ export function CallsView({
     void onAnswerCall(session);
   };
 
+  const replaceOrAddOutboundAudioTrack = async (
+    nextTrack: MediaStreamTrack | null,
+    owningStream: MediaStream | null
+  ) => {
+    const callSnapshot = activeCallRef.current;
+    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+      const transceivers = pc.getTransceivers();
+      const audioTransceiver = transceivers.find(
+        (t) =>
+          t.sender?.track?.kind === "audio" ||
+          t.receiver?.track?.kind === "audio"
+      );
+      const audioSender =
+        audioTransceiver?.sender ||
+        pc
+          .getSenders()
+          .find((s) => s.track?.kind === "audio" || (!s.track && s.dtmf !== undefined)) ||
+        null;
+
+      let needsRenegotiation = false;
+      if (nextTrack) {
+        if (audioSender) {
+          await audioSender.replaceTrack(nextTrack).catch(() => {});
+        } else {
+          const hostStream = owningStream || localStreamRef.current || new MediaStream([nextTrack]);
+          pc.addTrack(nextTrack, hostStream);
+          needsRenegotiation = true;
+        }
+      } else if (audioSender) {
+        await audioSender.replaceTrack(null).catch(() => {});
+      }
+
+      if (needsRenegotiation && callSnapshot?.status === "active") {
+        await sendOfferWithQueue(peerId, pc, callSnapshot.roomCode);
+      }
+    }
+  };
+
   const replaceOrAddLocalVideoTrack = async (nextTrack: MediaStreamTrack | null) => {
     const callSnapshot = activeCallRef.current;
     for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
@@ -1194,7 +1431,13 @@ export function CallsView({
             needsRenegotiation = true;
           }
         } else {
-          const hostStream = localStreamRef.current || screenStreamRef.current || new MediaStream([nextTrack]);
+          const hostStream =
+            (videoEffectsProcessorRef.current?.track === nextTrack
+              ? videoEffectsProcessorRef.current.stream
+              : null) ||
+            localStreamRef.current ||
+            screenStreamRef.current ||
+            new MediaStream([nextTrack]);
           pc.addTrack(nextTrack, hostStream);
           needsRenegotiation = true;
         }
@@ -1220,6 +1463,52 @@ export function CallsView({
     setMediaReadyTick((t) => t + 1);
   };
 
+  const createScreenAudioMix = async (
+    screenAudioTrack: MediaStreamTrack
+  ): Promise<{ track: MediaStreamTrack; stream: MediaStream } | null> => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    try {
+      const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      const dest = ctx.createMediaStreamDestination();
+      const micGain = ctx.createGain();
+      micGain.gain.value = micMuted ? 0 : 1;
+      const screenGain = ctx.createGain();
+      screenGain.gain.value = 1;
+
+      const micTrack =
+        localStreamRef.current?.getAudioTracks().find((t) => t.readyState === "live") || null;
+      if (micTrack) {
+        const micSource = ctx.createMediaStreamSource(new MediaStream([micTrack]));
+        micSource.connect(micGain);
+        micGain.connect(dest);
+      }
+
+      const screenSource = ctx.createMediaStreamSource(new MediaStream([screenAudioTrack]));
+      screenSource.connect(screenGain);
+      screenGain.connect(dest);
+
+      const mixedTrack = dest.stream.getAudioTracks()[0];
+      if (!mixedTrack) {
+        ctx.close().catch(() => {});
+        return null;
+      }
+
+      teardownScreenAudioMix();
+      screenAudioMixRef.current = { ctx, micGain, screenGain, dest, mixedTrack };
+      return { track: mixedTrack, stream: dest.stream };
+    } catch (err) {
+      logAudioIssue("screenAudioMix.init", err);
+      return null;
+    }
+  };
+
   const stopScreenShare = async (restoreCamera = true) => {
     const existing = screenStreamRef.current;
     if (existing) {
@@ -1229,19 +1518,32 @@ export function CallsView({
       });
       screenStreamRef.current = null;
     }
+
+    if (screenAudioMixRef.current) {
+      teardownScreenAudioMix();
+      const rawMicTrack =
+        localStreamRef.current?.getAudioTracks().find((t) => t.readyState === "live") || null;
+      await replaceOrAddOutboundAudioTrack(rawMicTrack, localStreamRef.current);
+    } else {
+      setScreenAudioActive(false);
+    }
+
     setIsScreenSharing(false);
+    setIsLocalStageSpotlight(false);
 
     if (!restoreCamera) return;
 
     const callSnapshot = activeCallRef.current;
-    const camTrack =
-      callSnapshot && callSnapshot.callType !== "audio" && !cameraOff
-        ? localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live") || null
-        : null;
+    const rawCamCandidate = resolvePostScreenShareVideoTrack({
+      callType: callSnapshot?.callType || "video",
+      cameraOff,
+      cameraTracks: localStreamRef.current?.getVideoTracks() || []
+    });
 
-    if (camTrack) {
-      camTrack.enabled = true;
-      await replaceOrAddLocalVideoTrack(camTrack);
+    if (rawCamCandidate) {
+      rawCamCandidate.enabled = true;
+      const effectiveTrack = getEffectiveLocalCameraTrack(false) || rawCamCandidate;
+      await replaceOrAddLocalVideoTrack(effectiveTrack);
     } else {
       await replaceOrAddLocalVideoTrack(null);
     }
@@ -1257,21 +1559,38 @@ export function CallsView({
       return;
     }
 
-    if (!navigator.mediaDevices?.getDisplayMedia) {
+    if (!isDisplayMediaSupported()) {
       onNotify("Screen sharing is not supported in this browser.");
       return;
     }
 
     try {
-      const screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: false
-      });
+      let screenStream: MediaStream;
+      try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia(
+          buildDisplayMediaConstraints(shareScreenWithAudio)
+        );
+      } catch (firstErr) {
+        const errName = firstErr instanceof Error ? firstErr.name : "";
+        if (errName === "NotAllowedError" || errName === "AbortError" || !shareScreenWithAudio) {
+          throw firstErr;
+        }
+        screenStream = await navigator.mediaDevices.getDisplayMedia(
+          buildDisplayMediaConstraints(false)
+        );
+      }
+
       const screenTrack = screenStream.getVideoTracks()[0];
       if (!screenTrack) {
         screenStream.getTracks().forEach((t) => t.stop());
         onNotify("No video track selected for screen sharing.");
         return;
+      }
+
+      try {
+        screenTrack.contentHint = "detail";
+      } catch {
+        // Ignore on browsers that disallow contentHint
       }
 
       screenTrack.onended = () => {
@@ -1281,8 +1600,38 @@ export function CallsView({
 
       screenStreamRef.current = screenStream;
       setIsScreenSharing(true);
+
+      const screenAudioTrack =
+        screenStream.getAudioTracks().find((t) => t.readyState === "live") || null;
+      let audioMixed = false;
+      if (screenAudioTrack) {
+        const mixed = await createScreenAudioMix(screenAudioTrack);
+        if (mixed) {
+          await replaceOrAddOutboundAudioTrack(mixed.track, mixed.stream);
+          setScreenAudioActive(true);
+          audioMixed = true;
+          if (recordingSessionRef.current) {
+            connectAudioTracksToRecorder(
+              recordingSessionRef.current,
+              new MediaStream([screenAudioTrack])
+            );
+          }
+        }
+        screenAudioTrack.onended = () => {
+          if (!screenAudioMixRef.current) return;
+          teardownScreenAudioMix();
+          const rawMicTrack =
+            localStreamRef.current?.getAudioTracks().find((t) => t.readyState === "live") || null;
+          void replaceOrAddOutboundAudioTrack(rawMicTrack, localStreamRef.current);
+        };
+      }
+
       await replaceOrAddLocalVideoTrack(screenTrack);
-      onNotify("Screen sharing is active.");
+      onNotify(
+        audioMixed
+          ? "Screen sharing with system/tab audio is active."
+          : "Screen sharing is active."
+      );
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name !== "NotAllowedError" && name !== "AbortError") {
@@ -1295,9 +1644,243 @@ export function CallsView({
     void callAudio.activateFromGesture();
     const next = !micMuted;
     setMicMuted(next);
+    if (screenAudioMixRef.current) {
+      screenAudioMixRef.current.micGain.gain.value = next ? 0 : 1;
+    }
     localStreamRef.current?.getAudioTracks().forEach((t) => {
       t.enabled = !next;
     });
+  };
+
+  const applyMicProcessingSettings = async (
+    nextSettings: MicAudioProcessingSettings,
+    statusLabel: string
+  ) => {
+    const prevSettings = micProcessingRef.current;
+    micProcessingRef.current = nextSettings;
+    setNoiseSuppressionEnabled(nextSettings.noiseSuppression);
+    setEchoCancellationEnabled(nextSettings.echoCancellation);
+
+    const existingMicTrack =
+      localStreamRef.current?.getAudioTracks().find((t) => t.readyState === "live") || null;
+    if (!existingMicTrack) {
+      onNotify(`${statusLabel}. Will apply when microphone connects.`);
+      return;
+    }
+
+    setApplyingMicProcessing(true);
+    try {
+      const nextConstraints = buildMicAudioConstraints(nextSettings);
+      let appliedInPlace = false;
+      if (typeof existingMicTrack.applyConstraints === "function") {
+        try {
+          await existingMicTrack.applyConstraints(nextConstraints);
+          const actual =
+            typeof existingMicTrack.getSettings === "function"
+              ? existingMicTrack.getSettings()
+              : null;
+          appliedInPlace = !needsAudioTrackConstraintReacquire(nextSettings, actual);
+        } catch (err) {
+          logAudioIssue("micTrack.applyConstraints", err, nextConstraints);
+        }
+      }
+
+      if (appliedInPlace) {
+        onNotify(statusLabel);
+        return;
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        onNotify("Live microphone filter updates are not supported in this browser.");
+        return;
+      }
+
+      const freshMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: nextConstraints,
+        video: false
+      });
+      const newMicTrack = freshMicStream.getAudioTracks()[0];
+      if (!newMicTrack) {
+        freshMicStream.getTracks().forEach((t) => t.stop());
+        onNotify("Could not refresh microphone audio track.");
+        return;
+      }
+
+      newMicTrack.enabled = !micMuted;
+      if (localStreamRef.current) {
+        localStreamRef.current.getAudioTracks().forEach((oldTrack) => {
+          localStreamRef.current?.removeTrack(oldTrack);
+          oldTrack.stop();
+        });
+        localStreamRef.current.addTrack(newMicTrack);
+      } else {
+        localStreamRef.current = freshMicStream;
+      }
+
+      const screenAudioTrack = screenStreamRef.current
+        ?.getAudioTracks()
+        .find((t) => t.readyState === "live");
+      if (screenAudioMixRef.current && screenAudioTrack) {
+        const rebuiltMix = await createScreenAudioMix(screenAudioTrack);
+        if (rebuiltMix) {
+          await replaceOrAddOutboundAudioTrack(rebuiltMix.track, rebuiltMix.stream);
+        }
+      } else {
+        await replaceOrAddOutboundAudioTrack(newMicTrack, localStreamRef.current);
+      }
+
+      if (recordingSessionRef.current) {
+        connectAudioTracksToRecorder(recordingSessionRef.current, localStreamRef.current);
+      }
+
+      onNotify(statusLabel);
+    } catch (err) {
+      logAudioIssue("applyMicProcessingSettings", err, nextSettings);
+      micProcessingRef.current = prevSettings;
+      setNoiseSuppressionEnabled(prevSettings.noiseSuppression);
+      setEchoCancellationEnabled(prevSettings.echoCancellation);
+      onNotify("Could not update microphone audio processing on this device.");
+    } finally {
+      setApplyingMicProcessing(false);
+    }
+  };
+
+  const handleToggleNoiseSuppression = () => {
+    void callAudio.activateFromGesture();
+    const nextValue = !noiseSuppressionEnabled;
+    void applyMicProcessingSettings(
+      {
+        noiseSuppression: nextValue,
+        echoCancellation: echoCancellationEnabled,
+        autoGainControl: DEFAULT_MIC_PROCESSING_SETTINGS.autoGainControl
+      },
+      nextValue ? "Background noise suppression enabled." : "Background noise suppression disabled."
+    );
+  };
+
+  const handleToggleEchoCancellation = () => {
+    void callAudio.activateFromGesture();
+    const nextValue = !echoCancellationEnabled;
+    void applyMicProcessingSettings(
+      {
+        noiseSuppression: noiseSuppressionEnabled,
+        echoCancellation: nextValue,
+        autoGainControl: DEFAULT_MIC_PROCESSING_SETTINGS.autoGainControl
+      },
+      nextValue ? "Echo cancellation enabled." : "Echo cancellation disabled."
+    );
+  };
+
+  const syncVideoEffectsPipeline = async (
+    nextConfig: VideoEffectsConfig,
+    cameraOffOverride = cameraOff
+  ) => {
+    videoEffectsConfigRef.current = nextConfig;
+    const callSnapshot = activeCallRef.current;
+    const rawCamTrack =
+      localStreamRef.current?.getVideoTracks().find((t) => t.readyState === "live") || null;
+    const wantsEffects =
+      isVideoEffectsActive(nextConfig) &&
+      !cameraOffOverride &&
+      Boolean(rawCamTrack) &&
+      callSnapshot?.callType !== "audio";
+
+    if (!wantsEffects || !rawCamTrack) {
+      const hadProcessor = Boolean(videoEffectsProcessorRef.current);
+      teardownVideoEffects();
+      if (hadProcessor && !isScreenSharingRef.current && !cameraOffOverride && rawCamTrack) {
+        rawCamTrack.enabled = true;
+        await replaceOrAddLocalVideoTrack(rawCamTrack);
+      } else {
+        setMediaReadyTick((t) => t + 1);
+      }
+      return;
+    }
+
+    rawCamTrack.enabled = true;
+    const existing = videoEffectsProcessorRef.current;
+    if (existing && existing.track.readyState === "live") {
+      existing.updateConfig(nextConfig);
+      setMediaReadyTick((t) => t + 1);
+      return;
+    }
+
+    teardownVideoEffects();
+    const proc = createVideoEffectsProcessor(rawCamTrack, nextConfig);
+    if (!proc) {
+      setBackgroundId("none");
+      setColorFilterId("natural");
+      onNotify("Virtual backgrounds are not supported in this browser.");
+      return;
+    }
+    videoEffectsProcessorRef.current = proc;
+    if (!isScreenSharingRef.current) {
+      await replaceOrAddLocalVideoTrack(proc.track);
+    } else {
+      setMediaReadyTick((t) => t + 1);
+    }
+  };
+
+  const handleSelectBackground = (nextBg: VirtualBackgroundId) => {
+    void callAudio.activateFromGesture();
+    if (nextBg === "custom" && !customBackgroundUrl) {
+      customBgInputRef.current?.click();
+      return;
+    }
+    setBackgroundId(nextBg);
+    void syncVideoEffectsPipeline({
+      backgroundId: nextBg,
+      filterId: colorFilterId,
+      customImageUrl: customBackgroundUrl
+    });
+  };
+
+  const handleSelectColorFilter = (nextFilter: VideoColorFilterId) => {
+    void callAudio.activateFromGesture();
+    setColorFilterId(nextFilter);
+    void syncVideoEffectsPipeline({
+      backgroundId,
+      filterId: nextFilter,
+      customImageUrl: customBackgroundUrl
+    });
+  };
+
+  const handleResetVideoEffects = () => {
+    setBackgroundId("none");
+    setColorFilterId("natural");
+    void syncVideoEffectsPipeline({
+      backgroundId: "none",
+      filterId: "natural",
+      customImageUrl: customBackgroundUrl
+    });
+    onNotify("Video background and filters reset to original.");
+  };
+
+  const handleCustomBackgroundFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    const validation = validateCustomBackgroundFile(file);
+    if (!validation.valid) {
+      onNotify(validation.reason || "Invalid background image.");
+      return;
+    }
+
+    if (customBgObjectUrlRef.current) {
+      URL.revokeObjectURL(customBgObjectUrlRef.current);
+    }
+    const objectUrl = URL.createObjectURL(file);
+    customBgObjectUrlRef.current = objectUrl;
+    setCustomBackgroundUrl(objectUrl);
+    setCustomBackgroundName(file.name);
+    setBackgroundId("custom");
+    void syncVideoEffectsPipeline({
+      backgroundId: "custom",
+      filterId: colorFilterId,
+      customImageUrl: objectUrl
+    });
+    onNotify(`Custom background loaded: ${file.name}`);
   };
 
   const handleToggleCamera = () => {
@@ -1311,7 +1894,8 @@ export function CallsView({
           .find((t) => t.readyState === "live");
         if (camTrack) {
           camTrack.enabled = true;
-          await replaceOrAddLocalVideoTrack(camTrack);
+          await syncVideoEffectsPipeline(videoEffectsConfigRef.current, false);
+          await replaceOrAddLocalVideoTrack(getEffectiveLocalCameraTrack(false) || camTrack);
         } else if (activeCallRef.current) {
           await handleRetryMediaPermissions();
         }
@@ -1326,6 +1910,7 @@ export function CallsView({
       if (next && localVideoRef.current) {
         localVideoRef.current.srcObject = null;
       }
+      void syncVideoEffectsPipeline(videoEffectsConfigRef.current, next);
       setMediaReadyTick((t) => t + 1);
     } else if (!next && activeCallRef.current) {
       void (async () => {
@@ -1345,7 +1930,8 @@ export function CallsView({
               localStreamRef.current = camStream;
             }
             setMediaError(null);
-            await replaceOrAddLocalVideoTrack(newCamTrack);
+            await syncVideoEffectsPipeline(videoEffectsConfigRef.current, false);
+            await replaceOrAddLocalVideoTrack(getEffectiveLocalCameraTrack(false) || newCamTrack);
             return;
           } catch {
             // Try fallback constraint
@@ -1379,7 +1965,7 @@ export function CallsView({
       setCompletedRecording(null);
     }
 
-    const includeVideo = activeCall.callType !== "audio";
+    const includeVideo = activeCall.callType !== "audio" || hasRemoteVideo || hasLiveLocalVideo;
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -1504,6 +2090,7 @@ export function CallsView({
     };
 
     connectAudioTracksToRecorder(session, localStreamRef.current);
+    connectAudioTracksToRecorder(session, screenStreamRef.current);
     connectAudioTracksToRecorder(session, remoteStreamRef.current);
 
     recorder.ondataavailable = (event) => {
@@ -1632,6 +2219,162 @@ export function CallsView({
   );
   const hasVisibleVideoStage = Boolean(
     activeCall && (hasRemoteVideo || hasLiveLocalVideo)
+  );
+  const canSwapStageViews = hasRemoteVideo && hasLiveLocalVideo;
+  const showLocalAsMain = hasLiveLocalVideo && (!hasRemoteVideo || isLocalStageSpotlight);
+  const screenShareBadgeLabel = formatScreenShareStatusBadge(
+    isScreenSharing,
+    screenAudioActive
+  );
+  const activeVideoEffectsBadge = formatVideoEffectsBadge({
+    backgroundId,
+    filterId: colorFilterId,
+    customImageUrl: customBackgroundUrl
+  });
+  const canAdjustVideoEffects = Boolean(
+    activeCall && activeCall.callType !== "audio" && videoEffectsSupported
+  );
+
+  useEffect(() => {
+    if ((!hasRemoteVideo || !hasLiveLocalVideo) && isLocalStageSpotlight) {
+      setIsLocalStageSpotlight(false);
+    }
+  }, [hasRemoteVideo, hasLiveLocalVideo, isLocalStageSpotlight]);
+
+  const renderVideoEffectsPanel = (inFullscreenOverlay: boolean) => (
+    <div className={`video-fx-panel ${inFullscreenOverlay ? "is-overlay" : ""}`}>
+      <div className="video-fx-header">
+        <div>
+          <div className="video-fx-title">
+            <Sparkles size={15} />
+            <span>Virtual Background &amp; Camera Filters</span>
+            {activeVideoEffectsBadge && (
+              <span className="badge green" style={{ fontSize: "0.72rem", padding: "3px 8px" }}>
+                {activeVideoEffectsBadge}
+              </span>
+            )}
+          </div>
+          <div className="video-fx-subtitle">
+            {isScreenSharing
+              ? "Screen sharing is active — camera effects resume when you return to camera view."
+              : cameraOff
+              ? "Turn on your camera to preview virtual backgrounds and color filters live."
+              : "Applied live to your camera feed for both you and call participants."}
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {activeVideoEffectsBadge && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleResetVideoEffects}
+            >
+              <RotateCcw size={13} />
+              Reset
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowVideoEffectsPanel(false)}
+            aria-label="Close background and filter controls"
+          >
+            <X size={14} />
+            Close
+          </button>
+        </div>
+      </div>
+
+      <div className="video-fx-section">
+        <div className="video-fx-label">Background</div>
+        <div className="video-fx-grid">
+          {VIRTUAL_BACKGROUND_OPTIONS.map((opt) => {
+            const selected = backgroundId === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={selected}
+                className={`video-fx-chip ${selected ? "active" : ""}`}
+                onClick={() => handleSelectBackground(opt.id)}
+              >
+                <span
+                  className={`video-fx-swatch ${opt.kind === "blur" ? "is-blur" : ""}`}
+                  style={{ background: opt.previewGradient }}
+                />
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            aria-pressed={backgroundId === "custom" && Boolean(customBackgroundUrl)}
+            className={`video-fx-chip ${
+              backgroundId === "custom" && customBackgroundUrl ? "active" : ""
+            }`}
+            onClick={() => customBgInputRef.current?.click()}
+            title={
+              customBackgroundName
+                ? `Current: ${customBackgroundName}. Click to change custom image`
+                : "Upload a custom background image"
+            }
+          >
+            <span
+              className="video-fx-swatch"
+              style={
+                customBackgroundUrl
+                  ? {
+                      backgroundImage: `url(${customBackgroundUrl})`,
+                      backgroundSize: "cover",
+                      backgroundPosition: "center"
+                    }
+                  : { background: "rgba(34, 211, 238, 0.14)" }
+              }
+            >
+              {!customBackgroundUrl && <ImagePlus size={13} />}
+            </span>
+            <span>{customBackgroundUrl ? "Custom Image" : "Upload Image"}</span>
+          </button>
+
+          {customBackgroundUrl && (
+            <button
+              type="button"
+              className="video-fx-chip"
+              onClick={() => customBgInputRef.current?.click()}
+              title="Choose a different custom background image"
+            >
+              <ImagePlus size={14} />
+              <span>Change Photo</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="video-fx-section">
+        <div className="video-fx-label">Camera Filter</div>
+        <div className="video-fx-grid">
+          {VIDEO_COLOR_FILTER_OPTIONS.map((filter) => {
+            const selected = colorFilterId === filter.id;
+            return (
+              <button
+                key={filter.id}
+                type="button"
+                aria-pressed={selected}
+                className={`video-fx-chip ${selected ? "active" : ""}`}
+                onClick={() => handleSelectColorFilter(filter.id)}
+              >
+                <span
+                  className="video-fx-swatch"
+                  style={{ background: filter.swatchGradient }}
+                />
+                <span>{filter.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
   );
 
   return (
@@ -1791,13 +2534,22 @@ export function CallsView({
                     ? `CONNECTED LIVE · ${(activeCall.callType || "video").toUpperCase()}`
                     : `${rtcStatus.toUpperCase()} · ${(activeCall.callType || "video").toUpperCase()}`}
                 </span>
-                {isScreenSharing && (
+                {screenShareBadgeLabel && (
                   <span
                     className="badge green"
                     style={{ marginLeft: 8 }}
                   >
                     <MonitorUp size={13} />
-                    Sharing Screen
+                    {screenShareBadgeLabel}
+                  </span>
+                )}
+                {activeVideoEffectsBadge && !isScreenSharing && activeCall.callType !== "audio" && (
+                  <span
+                    className="badge violet"
+                    style={{ marginLeft: 8 }}
+                  >
+                    <Sparkles size={13} />
+                    {activeVideoEffectsBadge}
                   </span>
                 )}
                 <h2 style={{ marginTop: 6 }}>{activePeerName}</h2>
@@ -1859,27 +2611,97 @@ export function CallsView({
               isCallFullscreen ? "is-fullscreen" : ""
             }`}
           >
-            {hasRemoteVideo ? (
+            {hasRemoteVideo && (
               <video
                 ref={remoteVideoRef}
-                className={`camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`}
+                className={
+                  showLocalAsMain
+                    ? `call-pip-video ${canSwapStageViews ? "clickable" : ""}`
+                    : `camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`
+                }
                 autoPlay
                 muted
                 playsInline
+                title={
+                  showLocalAsMain && canSwapStageViews
+                    ? "Tap to bring participant video to main stage"
+                    : undefined
+                }
+                onClick={
+                  showLocalAsMain && canSwapStageViews
+                    ? () => setIsLocalStageSpotlight(false)
+                    : undefined
+                }
               />
-            ) : hasLiveLocalVideo ? (
+            )}
+
+            {hasLiveLocalVideo && (
               <video
                 ref={localVideoRef}
-                className={`camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`}
+                className={
+                  showLocalAsMain
+                    ? `camera-preview ${videoFitMode === "cover" ? "fit-fill" : ""}`
+                    : `call-pip-video ${isScreenSharing ? "is-screen-share" : ""} ${
+                        canSwapStageViews ? "clickable" : ""
+                      }`
+                }
                 autoPlay
                 muted
                 playsInline
                 style={{ transform: isScreenSharing ? undefined : "scaleX(-1)" }}
+                title={
+                  !showLocalAsMain && canSwapStageViews
+                    ? isScreenSharing
+                      ? "Tap to spotlight your shared screen"
+                      : "Tap to spotlight your camera"
+                    : undefined
+                }
+                onClick={
+                  !showLocalAsMain && canSwapStageViews
+                    ? () => setIsLocalStageSpotlight(true)
+                    : undefined
+                }
               />
-            ) : null}
+            )}
 
             {hasVisibleVideoStage && (
               <div className="call-stage-toolbar">
+                {isScreenSharing && (
+                  <button
+                    type="button"
+                    className="call-stage-tool-btn danger"
+                    onClick={() => void handleToggleScreenShare()}
+                    title="Stop screen sharing"
+                  >
+                    <MonitorOff size={14} />
+                    Stop Sharing
+                  </button>
+                )}
+                {canAdjustVideoEffects && !isScreenSharing && (
+                  <button
+                    type="button"
+                    className={`call-stage-tool-btn ${
+                      showVideoEffectsPanel || activeVideoEffectsBadge ? "active" : ""
+                    }`}
+                    aria-pressed={showVideoEffectsPanel}
+                    onClick={() => setShowVideoEffectsPanel((prev) => !prev)}
+                    title="Virtual background blur, custom backdrop, and camera filters"
+                  >
+                    <Sparkles size={14} />
+                    Effects
+                  </button>
+                )}
+                {canSwapStageViews && (
+                  <button
+                    type="button"
+                    className="call-stage-tool-btn"
+                    onClick={() => setIsLocalStageSpotlight((prev) => !prev)}
+                    title="Swap main view and picture-in-picture"
+                  >
+                    <ArrowLeftRight size={14} />
+                    Swap View
+                  </button>
+                )}
                 <button
                   type="button"
                   className="call-stage-tool-btn"
@@ -1906,19 +2728,6 @@ export function CallsView({
                   {isCallFullscreen ? "Exit" : "Fullscreen"}
                 </button>
               </div>
-            )}
-
-            {hasRemoteVideo && hasLiveLocalVideo && (
-              <video
-                ref={localVideoRef}
-                className="call-pip-video"
-                autoPlay
-                muted
-                playsInline
-                style={{
-                  transform: isScreenSharing ? undefined : "scaleX(-1)"
-                }}
-              />
             )}
 
             <div
@@ -1969,7 +2778,19 @@ export function CallsView({
                 </div>
               </div>
             </div>
+
+            {isCallFullscreen && showVideoEffectsPanel && canAdjustVideoEffects && renderVideoEffectsPanel(true)}
           </div>
+
+          <input
+            ref={customBgInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleCustomBackgroundFileChange}
+            style={{ display: "none" }}
+          />
+
+          {!isCallFullscreen && showVideoEffectsPanel && canAdjustVideoEffects && renderVideoEffectsPanel(false)}
 
           {mediaError && (
             <div
@@ -2092,15 +2913,59 @@ export function CallsView({
                 {cameraOff ? "Turn Camera On" : "Turn Camera Off"}
               </button>
             )}
+            {activeCall.callType !== "audio" && (
+              <button
+                type="button"
+                className={`btn ${
+                  showVideoEffectsPanel || activeVideoEffectsBadge ? "btn-primary" : "btn-secondary"
+                }`}
+                aria-expanded={showVideoEffectsPanel}
+                disabled={!videoEffectsSupported}
+                title={
+                  videoEffectsSupported
+                    ? "Virtual background blur, custom images, and camera filters"
+                    : "Video effects are unavailable in this browser"
+                }
+                onClick={() => setShowVideoEffectsPanel((prev) => !prev)}
+              >
+                <Sparkles size={17} />
+                {activeVideoEffectsBadge ? `Effects · ${activeVideoEffectsBadge}` : "Background & Filters"}
+              </button>
+            )}
             <button
               type="button"
               className={`btn ${isScreenSharing ? "btn-primary" : "btn-secondary"}`}
               aria-pressed={isScreenSharing}
+              disabled={!screenShareSupported && !isScreenSharing}
+              title={
+                screenShareSupported
+                  ? isScreenSharing
+                    ? "Stop screen sharing"
+                    : "Share your screen, window, or browser tab"
+                  : "Screen sharing is unavailable in this browser"
+              }
               onClick={() => void handleToggleScreenShare()}
             >
               {isScreenSharing ? <MonitorOff size={17} /> : <MonitorUp size={17} />}
               {isScreenSharing ? "Stop Sharing" : "Share Screen"}
             </button>
+            {screenShareSupported && !isScreenSharing && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                aria-pressed={shareScreenWithAudio}
+                style={
+                  shareScreenWithAudio
+                    ? { borderColor: "var(--border-accent)" }
+                    : undefined
+                }
+                title="Include browser tab or system audio when sharing screen"
+                onClick={() => setShareScreenWithAudio((prev) => !prev)}
+              >
+                {shareScreenWithAudio ? <Volume2 size={17} /> : <VolumeX size={17} />}
+                {shareScreenWithAudio ? "Screen Audio: On" : "Screen Audio: Off"}
+              </button>
+            )}
             <button
               type="button"
               className={`btn ${isRecording ? "btn-danger" : "btn-secondary"}`}
@@ -2115,6 +2980,55 @@ export function CallsView({
               <PhoneOff size={17} />
               End Call
             </button>
+          </div>
+
+          <div className="call-audio-dsp-bar" aria-label="Microphone audio processing controls">
+            <div className="call-audio-dsp-info">
+              <span className="call-audio-dsp-label">
+                <AudioLines size={14} />
+                Mic Audio Processing
+              </span>
+              <span className="badge violet" style={{ fontSize: "0.72rem", padding: "3px 9px" }}>
+                {formatMicProcessingStatusBadge({
+                  noiseSuppression: noiseSuppressionEnabled,
+                  echoCancellation: echoCancellationEnabled
+                })}
+              </span>
+            </div>
+
+            <div className="call-audio-dsp-actions">
+              <button
+                type="button"
+                className={`dsp-toggle-pill ${noiseSuppressionEnabled ? "active" : ""}`}
+                aria-pressed={noiseSuppressionEnabled}
+                disabled={!audioProcessingCapabilities.noiseSuppression || applyingMicProcessing}
+                title={
+                  audioProcessingCapabilities.noiseSuppression
+                    ? "Reduce background fan, keyboard, and room noise on your microphone"
+                    : "Noise suppression is unsupported in this browser"
+                }
+                onClick={handleToggleNoiseSuppression}
+              >
+                <AudioLines size={14} />
+                <span>Noise Suppression: {noiseSuppressionEnabled ? "On" : "Off"}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`dsp-toggle-pill ${echoCancellationEnabled ? "active" : ""}`}
+                aria-pressed={echoCancellationEnabled}
+                disabled={!audioProcessingCapabilities.echoCancellation || applyingMicProcessing}
+                title={
+                  audioProcessingCapabilities.echoCancellation
+                    ? "Prevent speaker audio from echoing back into your microphone"
+                    : "Echo cancellation is unsupported in this browser"
+                }
+                onClick={handleToggleEchoCancellation}
+              >
+                <Waves size={14} />
+                <span>Echo Cancellation: {echoCancellationEnabled ? "On" : "Off"}</span>
+              </button>
+            </div>
           </div>
         </section>
       )}

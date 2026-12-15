@@ -95,6 +95,8 @@ data class PublishedVideo(
     val likesCount: Long = 0L,
     val commentsCount: Long = 0L,
     val durationSec: Long = 0L,
+    val backgroundTrackId: String? = null,
+    val backgroundTrackVolume: Int? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -144,6 +146,85 @@ data class ChatThread(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+val CHAT_REACTION_EMOJIS: List<String> = listOf(
+    "👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "👏"
+)
+
+data class MessageReactionSummary(
+    val emoji: String,
+    val count: Int,
+    val reactedByMe: Boolean,
+    val userIds: List<String>
+)
+
+fun normalizeRawReactionsMap(raw: Map<*, *>?): Map<String, List<String>> {
+    if (raw == null) return emptyMap()
+    val result = linkedMapOf<String, List<String>>()
+    CHAT_REACTION_EMOJIS.forEach { emoji ->
+        val entry = raw[emoji] as? List<*> ?: return@forEach
+        val cleanUids = entry.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotBlank) }
+            .distinct()
+            .take(20)
+        if (cleanUids.isNotEmpty()) {
+            result[emoji] = cleanUids
+        }
+    }
+    return result
+}
+
+fun toggleReactionInMap(
+    current: Map<String, List<String>>?,
+    emoji: String,
+    uid: String
+): Map<String, List<String>> {
+    val cleanUid = uid.trim()
+    if (cleanUid.isBlank() || emoji !in CHAT_REACTION_EMOJIS) {
+        return current?.let(::normalizeRawReactionsMap) ?: emptyMap()
+    }
+    val updated = linkedMapOf<String, List<String>>()
+    current?.forEach { (key, list) ->
+        if (key in CHAT_REACTION_EMOJIS) {
+            val cleanList = list.mapNotNull { it.trim().takeIf(String::isNotBlank) }.distinct().take(20)
+            if (cleanList.isNotEmpty()) {
+                updated[key] = cleanList
+            }
+        }
+    }
+    val existingUids = updated[emoji].orEmpty()
+    val nextUids = if (cleanUid in existingUids) {
+        existingUids.filter { it != cleanUid }
+    } else {
+        (existingUids + cleanUid).distinct().take(20)
+    }
+    if (nextUids.isEmpty()) {
+        updated.remove(emoji)
+    } else {
+        updated[emoji] = nextUids
+    }
+    return updated
+}
+
+fun summarizeMessageReactions(
+    reactions: Map<String, List<String>>?,
+    currentUserId: String
+): List<MessageReactionSummary> {
+    if (reactions.isNullOrEmpty()) return emptyList()
+    return CHAT_REACTION_EMOJIS.mapNotNull { emoji ->
+        val uids = reactions[emoji]
+            ?.mapNotNull { it.trim().takeIf(String::isNotBlank) }
+            ?.distinct()
+            .orEmpty()
+        if (uids.isEmpty()) null
+        else MessageReactionSummary(
+            emoji = emoji,
+            count = uids.size,
+            reactedByMe = currentUserId in uids,
+            userIds = uids
+        )
+    }
+}
+
+@Keep
 @IgnoreExtraProperties
 data class ChatMessage(
     @DocumentId val id: String = "",
@@ -154,6 +235,7 @@ data class ChatMessage(
     val text: String = "",
     val imageBase64: String? = null,
     val voiceDurationSec: Long? = null,
+    val reactions: Map<String, List<String>>? = null,
     val participantIds: List<String> = emptyList(),
     val isRead: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null
@@ -173,6 +255,8 @@ data class CallSession(
     val participantIds: List<String> = emptyList(),
     val participantNames: List<String>? = null,
     val durationSec: Long = 0L,
+    val backgroundTrackId: String? = null,
+    val backgroundTrackVolume: Int? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

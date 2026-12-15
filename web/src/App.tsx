@@ -792,8 +792,20 @@ export function App() {
               uid={user.uid}
               authorName={resolvedName}
               videos={publicVideos}
-              selectedVideo={selectedVideo}
+              liveSessions={callSessions.filter((s) => s.status !== "ended")}
+              selectedVideo={
+                selectedVideo
+                  ? publicVideos.find((v) => v.id === selectedVideo.id) ||
+                    myVideos.find((v) => v.id === selectedVideo.id) ||
+                    selectedVideo
+                  : null
+              }
               onSelectVideo={setSelectedVideo}
+              onStartLiveStream={() => void handleStartCall("video")}
+              onOpenLiveSession={(session) => {
+                setActiveCall(session);
+                setActiveTab("calls");
+              }}
               showUploadModal={showUploadModal}
               onOpenUploadModal={setShowUploadModal}
               onNotify={notify}

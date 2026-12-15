@@ -11,6 +11,7 @@ import com.example.R
 import com.example.data.CreatorProfile
 import com.example.data.PublishedVideo
 import com.example.databinding.ItemVideoFeedCardBinding
+import com.example.media.formatBackgroundMusicBadge
 import com.example.media.formatDuration
 
 data class VideoFeedUiItem(
@@ -172,6 +173,19 @@ class VideoFeedRecyclerAdapter(
                     binding.videoDescriptionText.visibility = View.GONE
                 }
 
+                val musicBadge = formatBackgroundMusicBadge(video.backgroundTrackId, video.backgroundTrackVolume)
+                if (musicBadge.isNotEmpty()) {
+                    binding.videoMusicBadge.visibility = View.VISIBLE
+                    binding.videoMusicBadge.text = "♪ $musicBadge"
+                    binding.videoMusicBadge.background = roundedSolidDrawable(
+                        fillColor = applyAlpha(palette.secondaryContainer, 0.88f),
+                        radiusPx = ctx.dpToPxF(8f)
+                    )
+                    binding.videoMusicBadge.setTextColor(palette.onSecondaryContainer)
+                } else {
+                    binding.videoMusicBadge.visibility = View.GONE
+                }
+
                 binding.videoAuthorName.text = video.authorName
                 binding.videoAuthorName.setTextColor(palette.primary)
 
@@ -309,7 +323,9 @@ class VideoFeedRecyclerAdapter(
                         oldItem.video.durationSec == newItem.video.durationSec &&
                         oldItem.video.thumbnailBase64 == newItem.video.thumbnailBase64 &&
                         oldItem.video.coverKey == newItem.video.coverKey &&
-                        oldItem.video.authorName == newItem.video.authorName
+                        oldItem.video.authorName == newItem.video.authorName &&
+                        oldItem.video.backgroundTrackId == newItem.video.backgroundTrackId &&
+                        oldItem.video.backgroundTrackVolume == newItem.video.backgroundTrackVolume
                 if (!mediaAndTextUnchanged) return null
                 return if (oldItem.authorProfile != newItem.authorProfile ||
                     oldItem.isAuthorOnline != newItem.isAuthorOnline
