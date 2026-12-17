@@ -81,6 +81,7 @@
     <string name="call_status_connecting">Connecting live audio…</string>
     <string name="call_status_connected_live">Live Audio Connected</string>
     <string name="call_status_reconnecting">Reconnecting…</string>
+    <string name="call_waiting_remote_video">Connecting video stream…</string>
     <string name="profile_change_photo">Change Photo</string>
     <string name="profile_view_full_photo">View Photo</string>
     <string name="profile_reset_google_photo">Use Google Photo</string>

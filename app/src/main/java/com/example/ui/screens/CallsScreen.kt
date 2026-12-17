@@ -5,12 +5,19 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewOutlineProvider
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +36,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -82,7 +90,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -704,7 +714,8 @@ internal fun ActiveCallStage(
     peerPhotoUrl: String? = null,
     peerAvatarBase64: String? = null,
     peerFallbackName: String? = null,
-    turnConfig: TurnRelayConfig? = null
+    turnConfig: TurnRelayConfig? = null,
+    initialShowCrossNetworkHint: Boolean = false
 ) {
     var isCameraEnabled by remember(session.roomCode) { mutableStateOf(session.callType != "audio") }
     val requiredPermissions = remember(isCameraEnabled) {
@@ -739,7 +750,8 @@ internal fun ActiveCallStage(
             peerPhotoUrl = peerPhotoUrl,
             peerAvatarBase64 = peerAvatarBase64,
             peerFallbackName = peerFallbackName,
-            turnConfig = turnConfig
+            turnConfig = turnConfig,
+            initialShowCrossNetworkHint = initialShowCrossNetworkHint
         )
     }
 }
@@ -765,7 +777,8 @@ private fun ActiveCallStageContent(
     peerPhotoUrl: String? = null,
     peerAvatarBase64: String? = null,
     peerFallbackName: String? = null,
-    turnConfig: TurnRelayConfig? = null
+    turnConfig: TurnRelayConfig? = null,
+    initialShowCrossNetworkHint: Boolean = false
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -817,10 +830,14 @@ private fun ActiveCallStageContent(
     val isMediaReady by rtcClient.isMediaReady.collectAsStateWithLifecycle()
     val isScreenSharing by rtcClient.isScreenSharing.collectAsStateWithLifecycle()
     val cameraError by rtcClient.cameraError.collectAsStateWithLifecycle()
-    var showCrossNetworkHint by remember(session.roomCode) { mutableStateOf(false) }
+    var showCrossNetworkHint by remember(session.roomCode, initialShowCrossNetworkHint) {
+        mutableStateOf(initialShowCrossNetworkHint)
+    }
 
-    LaunchedEffect(session.roomCode, session.status, rtcState) {
-        if (session.status == "active" &&
+    LaunchedEffect(session.roomCode, session.status, rtcState, initialShowCrossNetworkHint) {
+        if (initialShowCrossNetworkHint) {
+            showCrossNetworkHint = true
+        } else if (session.status == "active" &&
             (rtcState == RtcConnectionState.CONNECTING || rtcState == RtcConnectionState.RECONNECTING)
         ) {
             delay(7_000L)
@@ -935,10 +952,13 @@ private fun ActiveCallStageContent(
             )
             .testTag("active_call_stage")
     ) {
+        val isShowingRemote = primaryVideoTrack != null && liveRemoteVideoTrack != null
+        val showLocalPip = isShowingRemote && showLocalVideoSurface &&
+            liveLocalVideoTrack != null && rtcClient.eglBase != null
+
         when {
             primaryVideoTrack != null && rtcClient.eglBase != null -> {
                 val eglContext = rtcClient.eglBase!!.eglBaseContext
-                val isShowingRemote = liveRemoteVideoTrack != null
                 val primaryMirror = if (isShowingRemote || isScreenSharing) false else isFrontCamera
                 val primaryScaling = if (fitVideoToScreen) {
                     RendererCommon.ScalingType.SCALE_ASPECT_FIT
@@ -955,29 +975,43 @@ private fun ActiveCallStageContent(
                         .fillMaxSize()
                         .testTag(if (isShowingRemote) "webrtc_remote_video_surface" else "webrtc_local_video_surface")
                 )
-                if (isShowingRemote && showLocalVideoSurface) {
-                    liveLocalVideoTrack?.let { pipTrack ->
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .statusBarsPadding()
-                                .padding(top = 84.dp, end = 16.dp)
-                                .size(width = 112.dp, height = 164.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .border(
-                                    width = 1.5.dp,
-                                    color = Color.White.copy(alpha = 0.55f),
-                                    shape = RoundedCornerShape(16.dp)
-                                )
-                                .testTag("local_video_pip_surface")
+
+                AnimatedVisibility(
+                    visible = isShowingRemote && rtcState != RtcConnectionState.CONNECTED,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Surface(
+                        color = Color(0xAA0B111E),
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        modifier = Modifier.padding(horizontal = 32.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            WebRtcVideoSurface(
-                                videoTrack = pipTrack,
-                                eglContext = eglContext,
-                                mirror = if (isScreenSharing) false else isFrontCamera,
-                                scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
-                                isOverlay = true,
-                                modifier = Modifier.fillMaxSize()
+                            UserAvatarWithStatus(
+                                displayName = peerDisplayName,
+                                isOnline = session.status != "ended",
+                                avatarSize = 68.dp,
+                                isGroup = session.callType == "group",
+                                photoUrl = peerPhotoUrl,
+                                avatarBase64 = peerAvatarBase64
+                            )
+                            Text(
+                                text = peerDisplayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = stringResource(R.string.call_waiting_remote_video),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldMint
                             )
                         }
                     }
@@ -1055,123 +1089,215 @@ private fun ActiveCallStageContent(
             }
         }
 
-        // Top Call Info Overlay
-        Row(
+        // Top Call Info Overlay & Floating Sub-Header (header pill, action buttons, cross-network card, and PiP stay cleanly separated)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(16.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
                 .align(Alignment.TopCenter),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Surface(
-                color = Color.Black.copy(alpha = 0.68f),
-                shape = RoundedCornerShape(14.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                    Text(
-                        text = "Room ${session.roomCode}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White
-                    )
-                    ActiveCallStatusLabel(
-                        sessionStatus = session.status,
-                        rtcState = rtcState,
-                        activeStartedAtElapsedMs = activeStartedAtElapsedMs
-                    )
-                    if (isScreenSharing) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Surface(
+                        color = Color(0xCC0B111E),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (rtcState == RtcConnectionState.CONNECTED) {
+                                                EmeraldMint
+                                            } else {
+                                                Color(0xFFFBBF24)
+                                            }
+                                        )
+                                )
+                                Text(
+                                    text = "Room ${session.roomCode}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            ActiveCallStatusLabel(
+                                sessionStatus = session.status,
+                                rtcState = rtcState,
+                                activeStartedAtElapsedMs = activeStartedAtElapsedMs
+                            )
+                            if (isScreenSharing) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .padding(top = 4.dp)
+                                        .testTag("screen_sharing_active_badge")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ScreenShare,
+                                        contentDescription = null,
+                                        tint = EmeraldMint,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.call_screen_share_badge),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldMint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (hasActiveVideoSurface) {
+                        FilledTonalIconButton(
+                            onClick = { fitVideoToScreen = !fitVideoToScreen },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xCC0B111E),
+                                contentColor = if (fitVideoToScreen) EmeraldMint else Color.White
+                            ),
                             modifier = Modifier
-                                .padding(top = 4.dp)
-                                .testTag("screen_sharing_active_badge")
+                                .size(48.dp)
+                                .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                                .testTag("toggle_video_scaling_button")
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ScreenShare,
-                                contentDescription = null,
-                                tint = EmeraldMint,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.call_screen_share_badge),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldMint
+                                imageVector = Icons.Filled.AspectRatio,
+                                contentDescription = stringResource(
+                                    if (fitVideoToScreen) R.string.call_video_fill_screen
+                                    else R.string.call_video_fit_screen
+                                )
                             )
                         }
                     }
-                    if (showCrossNetworkHint) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .padding(top = 6.dp)
-                                .width(220.dp)
-                                .testTag("cross_network_hint_box")
-                        ) {
-                            if (!rtcClient.hasTurnRelay) {
-                                Text(
-                                    text = stringResource(R.string.call_cross_network_relay_hint),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFFDE68A)
-                                )
+                    FilledTonalIconButton(
+                        onClick = {
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, "Join my PulseCast call! Room code: ${session.roomCode}")
                             }
-                            FilledTonalButton(
-                                onClick = { rtcClient.triggerIceRestart() },
-                                modifier = Modifier.testTag("call_retry_network_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.call_retry_network))
-                            }
-                        }
+                            context.startActivity(Intent.createChooser(shareIntent, "Invite to Call"))
+                        },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color(0xCC0B111E),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                            .testTag("share_room_button")
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share room code")
                     }
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (hasActiveVideoSurface) {
-                    FilledTonalIconButton(
-                        onClick = { fitVideoToScreen = !fitVideoToScreen },
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = Color.Black.copy(alpha = 0.68f),
-                            contentColor = if (fitVideoToScreen) EmeraldMint else Color.White
-                        ),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("toggle_video_scaling_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AspectRatio,
-                            contentDescription = stringResource(
-                                if (fitVideoToScreen) R.string.call_video_fill_screen
-                                else R.string.call_video_fit_screen
-                            )
-                        )
-                    }
-                }
-                FilledTonalIconButton(
-                    onClick = {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, "Join my PulseCast call! Room code: ${session.roomCode}")
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, "Invite to Call"))
-                    },
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = Color.Black.copy(alpha = 0.68f),
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier.size(48.dp)
+            if (showCrossNetworkHint || showLocalPip) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Icon(Icons.Filled.Share, contentDescription = "Share room code")
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.TopStart
+                    ) {
+                        if (showCrossNetworkHint) {
+                            Surface(
+                                color = Color(0xD90F172A),
+                                shape = RoundedCornerShape(18.dp),
+                                border = BorderStroke(1.dp, Color(0xFFFDE68A).copy(alpha = 0.35f)),
+                                modifier = Modifier.widthIn(max = 260.dp)
+                            ) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .padding(12.dp)
+                                        .testTag("cross_network_hint_box")
+                                ) {
+                                    if (!rtcClient.hasTurnRelay) {
+                                        Text(
+                                            text = stringResource(R.string.call_cross_network_relay_hint),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            lineHeight = 16.sp,
+                                            color = Color(0xFFFDE68A)
+                                        )
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { rtcClient.triggerIceRestart() },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("call_retry_network_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = stringResource(R.string.call_retry_network),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showLocalPip) {
+                        val pipTrack = liveLocalVideoTrack!!
+                        val eglContext = rtcClient.eglBase!!.eglBaseContext
+                        Box(
+                            modifier = Modifier
+                                .size(width = 104.dp, height = 148.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color(0xFF0E1525))
+                                .border(
+                                    width = 1.5.dp,
+                                    color = Color.White.copy(alpha = 0.68f),
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                .testTag("local_video_pip_surface")
+                        ) {
+                            WebRtcVideoSurface(
+                                videoTrack = pipTrack,
+                                eglContext = eglContext,
+                                mirror = if (isScreenSharing) false else isFrontCamera,
+                                scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                                isOverlay = true,
+                                cornerRadiusDp = 18f,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1350,6 +1476,8 @@ private fun ActiveCallStatusLabel(
         } else {
             MaterialTheme.colorScheme.primary
         },
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier.testTag("active_call_status_label")
     )
 }
@@ -1366,7 +1494,8 @@ private fun WebRtcVideoSurface(
     mirror: Boolean,
     scalingType: RendererCommon.ScalingType,
     isOverlay: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cornerRadiusDp: Float = 0f
 ) {
     val context = LocalContext.current
     val trackIdentity = System.identityHashCode(videoTrack)
@@ -1376,6 +1505,15 @@ private fun WebRtcVideoSurface(
         var isReleased by remember { mutableStateOf(false) }
         val renderer = remember {
             SurfaceViewRenderer(context).apply {
+                if (cornerRadiusDp > 0f) {
+                    val radiusPx = cornerRadiusDp * context.resources.displayMetrics.density
+                    clipToOutline = true
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+                        }
+                    }
+                }
                 isInitialized = runCatching {
                     init(eglContext, null)
                     setScalingType(scalingType)

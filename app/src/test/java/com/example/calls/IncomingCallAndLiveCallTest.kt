@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -383,6 +384,40 @@ class IncomingCallAndLiveCallTest {
         composeRule.onNodeWithTag("end_call_button").assertIsDisplayed().performClick()
 
         assertNotNull(endedWithDuration)
+    }
+
+    @Test
+    fun activeVideoCallStage_crossNetworkHintAndTopBar_doNotOverlap() {
+        val session = CallSession(
+            id = "PULSE-58B9",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-58B9",
+            callType = "video",
+            status = "active",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice Vance", "Bob Rivera")
+        )
+
+        composeRule.setContent {
+            PulseCastTheme {
+                ActiveCallStage(
+                    session = session,
+                    currentUserId = "uid_bob",
+                    onEndCall = {},
+                    initialShowCrossNetworkHint = true
+                )
+            }
+        }
+
+        val statusBounds = composeRule.onNodeWithTag("active_call_status_label").assertIsDisplayed().getBoundsInRoot()
+        val shareBounds = composeRule.onNodeWithTag("share_room_button").assertIsDisplayed().getBoundsInRoot()
+        val hintBounds = composeRule.onNodeWithTag("cross_network_hint_box").assertIsDisplayed().getBoundsInRoot()
+        composeRule.onNodeWithTag("call_retry_network_button").assertIsDisplayed()
+
+        assertTrue("Header status should stay to the left of share button", statusBounds.right <= shareBounds.left)
+        assertTrue("Cross-network hint card must appear below header status", hintBounds.top >= statusBounds.bottom)
+        assertTrue("Cross-network hint card must appear below share button", hintBounds.top >= shareBounds.bottom)
     }
 
     @Test
