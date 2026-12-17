@@ -21,7 +21,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,7 +39,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -72,6 +70,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -682,18 +681,16 @@ private fun MessageBubble(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 6.dp,
                 shadowElevation = 6.dp,
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(24.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .padding(bottom = 6.dp, start = if (isMine) 24.dp else 40.dp, end = if (isMine) 0.dp else 16.dp)
                     .testTag("reaction_picker_${message.id}")
             ) {
-                Row(
-                    modifier = Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                FlowRow(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     CHAT_REACTION_EMOJIS.forEachIndexed { idx, emoji ->
                         val isActive = reactionSummaries.any { it.emoji == emoji && it.reactedByMe }
@@ -715,11 +712,14 @@ private fun MessageBubble(
                                 null
                             },
                             modifier = Modifier
-                                .size(38.dp)
+                                .minimumInteractiveComponentSize()
                                 .semantics { contentDescription = pickCd }
                                 .testTag("reaction_option_${message.id}_$idx")
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier.size(38.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Text(text = emoji, fontSize = 18.sp)
                             }
                         }
@@ -730,9 +730,7 @@ private fun MessageBubble(
                                 onCopyText(copyableText)
                                 onToggleReactionPicker()
                             },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("reaction_picker_copy_${message.id}")
+                            modifier = Modifier.testTag("reaction_picker_copy_${message.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
