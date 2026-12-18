@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowLeftRight,
   AudioLines,
   Check,
@@ -42,6 +43,15 @@ import { callAudio, logAudioIssue, type AudioUiState } from "../callAudio";
 import { useUser } from "../hooks/useUser";
 import { buildIceConfiguration } from "../webrtcConfig";
 import {
+  extractDiagnosticsFromStats,
+  formatIceRouteLabel,
+  formatNetworkBadgeLabel,
+  formatQualityLabel,
+  type CallNetworkDiagnostics,
+  type DiagnosticsBitrateSample,
+  type RtcStatLike
+} from "../callDiagnostics";
+import {
   buildDisplayMediaConstraints,
   formatScreenShareStatusBadge,
   isDisplayMediaSupported,
@@ -69,6 +79,12 @@ import {
   needsAudioTrackConstraintReacquire,
   type MicAudioProcessingSettings
 } from "../audioProcessing";
+import {
+  createIdleStunTurnProbeResult,
+  runLiveStunTurnProbe,
+  type StunTurnProbeResult
+} from "../stunTurnProbe";
+import { DualNetworkMetricGauges, StunTurnProbePanel } from "./NetworkDiagnosticGauge";
 import type { CallSession, CallSignal, CreatorProfile, PublicAppConfig } from "../types";
 import { UserAvatar } from "./UserAvatar";
 
@@ -231,6 +247,23 @@ export function CallsView({
   const [videoFitMode, setVideoFitMode] = useState<"contain" | "cover">("contain");
   const [isCallFullscreen, setIsCallFullscreen] = useState(false);
   const [crossNetworkStalled, setCrossNetworkStalled] = useState(false);
+  const [showDiagnosticsPanel, setShowDiagnosticsPanel] = useState(false);
+  const [networkDiagnostics, setNetworkDiagnostics] = useState<CallNetworkDiagnostics>(() => ({
+    qualityTier: "connecting",
+    routeType: "unknown",
+    rttMs: null,
+    packetLossPct: null,
+    kbps: null,
+    iceConnectionState: "new",
+    hasTurnConfigured: false,
+    localCandidateType: null,
+    remoteCandidateType: null
+  }));
+  const diagnosticsSampleRef = useRef<DiagnosticsBitrateSample | null>(null);
+  const [stunTurnProbe, setStunTurnProbe] = useState<StunTurnProbeResult>(() =>
+    createIdleStunTurnProbeResult(false)
+  );
+  const probeAbortRef = useRef<AbortController | null>(null);
 
   const iceConfig = useMemo(() => buildIceConfiguration(publicAppConfig), [publicAppConfig]);
   const screenShareSupported = useMemo(() => isDisplayMediaSupported(), []);
@@ -489,6 +522,19 @@ export function CallsView({
     setAudioPlaybackBlocked(false);
     setMediaSettledCallId(null);
     setCrossNetworkStalled(false);
+    setShowDiagnosticsPanel(false);
+    diagnosticsSampleRef.current = null;
+    setNetworkDiagnostics({
+      qualityTier: "connecting",
+      routeType: "unknown",
+      rttMs: null,
+      packetLossPct: null,
+      kbps: null,
+      iceConnectionState: "new",
+      hasTurnConfigured: iceConfig.hasTurnRelay,
+      localCandidateType: null,
+      remoteCandidateType: null
+    });
     setRtcStatus("waiting");
   };
 
@@ -512,8 +558,21 @@ export function CallsView({
         URL.revokeObjectURL(customBgObjectUrlRef.current);
         customBgObjectUrlRef.current = null;
       }
+      probeAbortRef.current?.abort();
     };
   }, []);
+
+  const handleRunStunTurnProbe = () => {
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    void runLiveStunTurnProbe({
+      iceServers: iceConfig.iceServers,
+      hasTurnConfigured: iceConfig.hasTurnRelay,
+      onUpdate: (next) => setStunTurnProbe(next),
+      signal: controller.signal
+    });
+  };
 
   // Subscribe to Web Audio autoplay state & install global gesture unlock
   useEffect(() => {
@@ -1245,6 +1304,55 @@ export function CallsView({
     setCrossNetworkStalled(false);
     return undefined;
   }, [activeCall?.id, activeCall?.status, rtcStatus]);
+
+  useEffect(() => {
+    if (!activeCall || activeCall.status === "ended") {
+      diagnosticsSampleRef.current = null;
+      return undefined;
+    }
+
+    let cancelled = false;
+    const pollStats = async () => {
+      const firstPc = Array.from(peerConnectionsRef.current.values())[0];
+      if (!firstPc) {
+        if (!cancelled) {
+          setNetworkDiagnostics((prev) => ({
+            ...prev,
+            qualityTier: rtcStatus === "reconnecting" ? "poor" : rtcStatus === "connected" ? "good" : "connecting",
+            hasTurnConfigured: iceConfig.hasTurnRelay
+          }));
+        }
+        return;
+      }
+      try {
+        const report = await firstPc.getStats();
+        if (cancelled) return;
+        const statsRecords: RtcStatLike[] = [];
+        report.forEach((stat) => {
+          statsRecords.push(stat as unknown as RtcStatLike);
+        });
+        const result = extractDiagnosticsFromStats(statsRecords, {
+          rtcStatus,
+          iceConnectionState: firstPc.iceConnectionState || "new",
+          hasTurnConfigured: iceConfig.hasTurnRelay,
+          previousSample: diagnosticsSampleRef.current
+        });
+        diagnosticsSampleRef.current = result.nextSample;
+        setNetworkDiagnostics(result.diagnostics);
+      } catch {
+        // Ignore transient getStats failure while closing peer connection
+      }
+    };
+
+    void pollStats();
+    const timer = window.setInterval(() => {
+      void pollStats();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeCall?.id, activeCall?.status, rtcStatus, iceConfig.hasTurnRelay]);
 
   // Process incoming WebRTC signals sequentially after local media setup settles
   useEffect(() => {
@@ -2552,6 +2660,30 @@ export function CallsView({
                     {activeVideoEffectsBadge}
                   </span>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnosticsPanel((prev) => !prev)}
+                  className={`badge ${
+                    networkDiagnostics.qualityTier === "excellent" ||
+                    networkDiagnostics.qualityTier === "good"
+                      ? "green"
+                      : "violet"
+                  }`}
+                  style={{
+                    marginLeft: 8,
+                    cursor: "pointer",
+                    borderColor:
+                      networkDiagnostics.qualityTier === "poor"
+                        ? "rgba(248, 113, 113, 0.55)"
+                        : undefined,
+                    color:
+                      networkDiagnostics.qualityTier === "poor" ? "#fca5a5" : undefined
+                  }}
+                  title="Toggle live call network diagnostics"
+                >
+                  <Activity size={13} />
+                  {formatNetworkBadgeLabel(networkDiagnostics)}
+                </button>
                 <h2 style={{ marginTop: 6 }}>{activePeerName}</h2>
                 <div style={{ color: "var(--text-secondary)", fontSize: "0.85rem", marginTop: 2 }}>
                   Room {activeCall.roomCode} · Participants:{" "}
@@ -2879,6 +3011,113 @@ export function CallsView({
                 <RefreshCw size={14} />
                 Reconnect Call
               </button>
+            </div>
+          )}
+
+          {showDiagnosticsPanel && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: 14,
+                borderRadius: 14,
+                background: "rgba(15, 23, 42, 0.85)",
+                border: "1px solid rgba(148, 163, 184, 0.25)",
+                display: "grid",
+                gap: 10
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "0.9rem" }}>
+                  <Activity size={15} />
+                  <span>Live Network Diagnostics</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleReconnectCall}
+                  >
+                    <RefreshCw size={13} />
+                    Refresh ICE Route
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setShowDiagnosticsPanel(false)}
+                    aria-label="Close network diagnostics"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <DualNetworkMetricGauges
+                rttMs={networkDiagnostics.rttMs}
+                packetLossPct={networkDiagnostics.packetLossPct}
+                compact
+              />
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+                  gap: 10,
+                  fontSize: "0.82rem"
+                }}
+              >
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>Quality</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {formatQualityLabel(networkDiagnostics.qualityTier)}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>ICE Route</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {formatIceRouteLabel(networkDiagnostics.routeType)}
+                    {networkDiagnostics.localCandidateType && networkDiagnostics.remoteCandidateType
+                      ? ` (${networkDiagnostics.localCandidateType} → ${networkDiagnostics.remoteCandidateType})`
+                      : ""}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>Latency (RTT)</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {networkDiagnostics.rttMs !== null ? `${networkDiagnostics.rttMs} ms` : "Measuring..."}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>Packet Loss</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {networkDiagnostics.packetLossPct !== null
+                      ? `${networkDiagnostics.packetLossPct}%`
+                      : "0.0%"}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>Bitrate</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {networkDiagnostics.kbps !== null ? `${networkDiagnostics.kbps} kbps` : "Calculating..."}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 10, background: "rgba(255,255,255,0.04)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>TURN Relay</div>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {iceConfig.hasTurnRelay ? "Configured" : "STUN only (LAN/open NAT)"}
+                  </div>
+                </div>
+              </div>
+              <StunTurnProbePanel
+                result={stunTurnProbe}
+                hasTurnConfigured={iceConfig.hasTurnRelay}
+                onRunProbe={handleRunStunTurnProbe}
+                title="Active Call STUN / TURN Path Test"
+              />
             </div>
           )}
 
@@ -3264,6 +3503,15 @@ export function CallsView({
           </form>
         </section>
       </div>
+
+      <section className="card" style={{ marginTop: 20 }}>
+        <StunTurnProbePanel
+          result={stunTurnProbe}
+          hasTurnConfigured={iceConfig.hasTurnRelay}
+          onRunProbe={handleRunStunTurnProbe}
+          title="Cross-Network STUN / TURN Latency & Packet Loss Gauge"
+        />
+      </section>
 
       <section className="card" style={{ marginTop: 20 }}>
         <h3 style={{ marginBottom: 14 }}>Recent Call Sessions</h3>

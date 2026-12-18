@@ -515,4 +515,81 @@ class IncomingCallAndLiveCallTest {
         MessageNotificationCoordinator.isAppForeground = false
         MessageNotificationCoordinator.isViewingChatsTab = false
     }
+
+    @Test
+    fun activeCallStage_diagnosticsChipAndPanel_toggleCleanly() {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as Application
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+
+        val session = CallSession(
+            id = "PULSE-DIAG1",
+            hostId = "uid_alice",
+            hostName = "Alice Vance",
+            roomCode = "PULSE-DIAG1",
+            callType = "audio",
+            status = "active",
+            participantIds = listOf("uid_alice", "uid_bob"),
+            participantNames = listOf("Alice Vance", "Bob Rivera")
+        )
+
+        composeRule.setContent {
+            PulseCastTheme {
+                ActiveCallStage(
+                    session = session,
+                    currentUserId = "uid_bob",
+                    onEndCall = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("call_network_diagnostics_chip").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("call_network_diagnostics_panel").assertIsDisplayed()
+        composeRule.onNodeWithTag("latency_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("packet_loss_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_reconnect_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_close_button").performClick()
+        composeRule.onNodeWithTag("call_network_diagnostics_panel").assertDoesNotExist()
+    }
+
+    @Test
+    fun stunTurnProbeDiagnosticCard_displaysGaugesAndTriggersProbeCallback() {
+        var probed = false
+        val sampleState = StunTurnProbeState(
+            phase = ProbePhase.COMPLETED,
+            statusMessage = "TURN relay & STUN verified.",
+            stunReachable = true,
+            turnReachable = true,
+            stunGatherMs = 42,
+            turnGatherMs = 108,
+            probesSent = 16,
+            probesTotal = 16,
+            probesReceived = 16,
+            avgRttMs = 74,
+            minRttMs = 62,
+            maxRttMs = 96,
+            jitterMs = 11,
+            packetLossPct = 0.0,
+            verifiedRoute = IceRouteType.TURN_RELAY,
+            qualityTier = NetworkQualityTier.EXCELLENT,
+            hasTurnConfigured = true
+        )
+
+        composeRule.setContent {
+            PulseCastTheme {
+                StunTurnProbeDiagnosticCard(
+                    probeState = sampleState,
+                    hasTurnConfigured = true,
+                    onRunProbe = { probed = true },
+                    buttonTestTag = "calls_run_stun_turn_probe_button"
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("stun_turn_probe_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("latency_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("packet_loss_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("stun_turn_probe_summary").assertIsDisplayed()
+        composeRule.onNodeWithTag("calls_run_stun_turn_probe_button").assertIsDisplayed().performClick()
+        assertTrue(probed)
+    }
 }

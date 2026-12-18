@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import com.example.R
 import com.example.data.CallSession
+import com.example.security.configureAppCheck
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -76,6 +77,7 @@ class CallActionReceiver : BroadcastReceiver() {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
+                            configureAppCheck(context, intent)
                             val currentUser = FirebaseAuth.getInstance().currentUser
                             if (currentUser != null) {
                                 val dbId = context.getString(R.string.firestore_database_id)
@@ -111,6 +113,7 @@ class CallActionReceiver : BroadcastReceiver() {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
+                            configureAppCheck(context, intent)
                             val currentUser = FirebaseAuth.getInstance().currentUser
                             if (currentUser != null) {
                                 val dbId = context.getString(R.string.firestore_database_id)

@@ -69,4 +69,30 @@ class WebRtcIceConfigTest {
     assertEquals(WebRtcIceConfig.DEFAULT_STUN_URLS.size, stunOnlySpecs.size)
     assertNull(stunOnlySpecs.first().username)
   }
+
+  @Test
+  fun turnPresetsAndEvaluateTurnReadiness_validateCrossNetworkRequirements() {
+    assertTrue(WebRtcIceConfig.TURN_RELAY_PRESETS.isNotEmpty())
+    val meteredPreset = WebRtcIceConfig.TURN_RELAY_PRESETS.first { it.id == "metered_global_tcp" }
+
+    val missingCreds = WebRtcIceConfig.evaluateTurnReadiness(
+      urlsRaw = meteredPreset.urls.joinToString("\n"),
+      username = "",
+      credential = ""
+    )
+    assertTrue(missingCreds.hasRelayUrl)
+    assertTrue(missingCreds.hasTlsOrTcpPort)
+    assertFalse(missingCreds.hasCredentials)
+    assertFalse(missingCreds.isReadyForCrossNetwork)
+
+    val ready = WebRtcIceConfig.evaluateTurnReadiness(
+      urlsRaw = meteredPreset.urls.joinToString("\n"),
+      username = "relay_user",
+      credential = "relay_secret"
+    )
+    assertTrue(ready.hasRelayUrl)
+    assertTrue(ready.hasTlsOrTcpPort)
+    assertTrue(ready.hasCredentials)
+    assertTrue(ready.isReadyForCrossNetwork)
+  }
 }

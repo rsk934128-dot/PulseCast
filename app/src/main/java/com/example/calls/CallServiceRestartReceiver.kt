@@ -3,6 +3,7 @@ package com.example.calls
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.example.security.configureAppCheck
 import com.google.firebase.auth.FirebaseAuth
 
 /**
@@ -17,6 +18,7 @@ class CallServiceRestartReceiver : BroadcastReceiver() {
             action == Intent.ACTION_MY_PACKAGE_REPLACED
         if (!isSupportedAction) return
 
+        configureAppCheck(context, intent)
         val signedIn = FirebaseAuth.getInstance().currentUser != null ||
             CallIncomingCoordinator.getPersistedSignedInUid(context) != null
         val alertsEnabled = CallIncomingCoordinator.isPersistedAlertsEnabled(context)

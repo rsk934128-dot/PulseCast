@@ -100,6 +100,18 @@ class WebRtcCallClient(
     private val _cameraError = MutableStateFlow<String?>(null)
     val cameraError: StateFlow<String?> = _cameraError.asStateFlow()
 
+    val hasTurnRelay: Boolean
+        get() = WebRtcIceConfig.hasRelayServer(turnConfig)
+
+    private val _networkDiagnostics = MutableStateFlow(
+        CallNetworkDiagnostics(
+            qualityTier = NetworkQualityTier.CONNECTING,
+            routeType = IceRouteType.UNKNOWN,
+            hasTurnConfigured = hasTurnRelay
+        )
+    )
+    val networkDiagnostics: StateFlow<CallNetworkDiagnostics> = _networkDiagnostics.asStateFlow()
+
     var eglBase: EglBase? = null
         private set
 
@@ -117,9 +129,6 @@ class WebRtcCallClient(
     private var screenVideoSource: VideoSource? = null
     private var screenVideoTrack: VideoTrack? = null
 
-    val hasTurnRelay: Boolean
-        get() = WebRtcIceConfig.hasRelayServer(turnConfig)
-
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val candidateLock = Any()
     private val pendingIceCandidates = mutableMapOf<String, MutableList<IceCandidate>>()
@@ -130,6 +139,8 @@ class WebRtcCallClient(
     private val iceRestartCounts = ConcurrentHashMap<String, Int>()
     private val lastIceRestartAtMs = ConcurrentHashMap<String, Long>()
     private val disconnectedRetryJobs = ConcurrentHashMap<String, Job>()
+    private var statsPollingJob: Job? = null
+    private var lastBitrateSample: DiagnosticsBitrateSample? = null
 
     private var audioManager: AudioManager? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -929,22 +940,39 @@ class WebRtcCallClient(
 
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                 if (isDisposed) return
+                val iceStateLabel = newState?.name?.lowercase() ?: "unknown"
                 when (newState) {
                     PeerConnection.IceConnectionState.CHECKING -> {
                         disconnectedRetryJobs.remove(peerId)?.cancel()
                         _connectionState.value = RtcConnectionState.CONNECTING
+                        _networkDiagnostics.value = _networkDiagnostics.value.copy(
+                            qualityTier = NetworkQualityTier.CONNECTING,
+                            iceConnectionState = iceStateLabel
+                        )
                     }
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
                         disconnectedRetryJobs.remove(peerId)?.cancel()
                         iceRestartCounts[peerId] = 0
                         _connectionState.value = RtcConnectionState.CONNECTED
+                        _networkDiagnostics.value = _networkDiagnostics.value.copy(
+                            qualityTier = CallNetworkDiagnosticsEngine.classifyNetworkQuality(
+                                rtcState = RtcConnectionState.CONNECTED,
+                                rttMs = _networkDiagnostics.value.rttMs,
+                                packetLossPct = _networkDiagnostics.value.packetLossPct
+                            ),
+                            iceConnectionState = iceStateLabel
+                        )
                         scope.launch {
                             if (!isDisposed) refreshRemoteVideoTrack()
                         }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
                         _connectionState.value = RtcConnectionState.RECONNECTING
+                        _networkDiagnostics.value = _networkDiagnostics.value.copy(
+                            qualityTier = NetworkQualityTier.POOR,
+                            iceConnectionState = iceStateLabel
+                        )
                         disconnectedRetryJobs.remove(peerId)?.cancel()
                         disconnectedRetryJobs[peerId] = scope.launch {
                             delay(5_000L)
@@ -960,6 +988,10 @@ class WebRtcCallClient(
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
                         _connectionState.value = RtcConnectionState.RECONNECTING
+                        _networkDiagnostics.value = _networkDiagnostics.value.copy(
+                            qualityTier = NetworkQualityTier.POOR,
+                            iceConnectionState = iceStateLabel
+                        )
                         disconnectedRetryJobs.remove(peerId)?.cancel()
                         scope.launch {
                             if (isDisposed) return@launch
@@ -967,7 +999,11 @@ class WebRtcCallClient(
                             attemptIceRestart(peerId, activePc)
                         }
                     }
-                    else -> Unit
+                    else -> {
+                        _networkDiagnostics.value = _networkDiagnostics.value.copy(
+                            iceConnectionState = iceStateLabel
+                        )
+                    }
                 }
             }
 
@@ -1067,7 +1103,36 @@ class WebRtcCallClient(
             }
         }
         peerConnections[peerId] = pc
+        startDiagnosticsPolling()
         return pc
+    }
+
+    private fun startDiagnosticsPolling() {
+        if (statsPollingJob?.isActive == true || isDisposed) return
+        statsPollingJob = scope.launch {
+            while (!isDisposed) {
+                val activePc = peerConnections.values.firstOrNull()
+                if (activePc != null) {
+                    val iceName = runCatching { activePc.iceConnectionState()?.name?.lowercase() }
+                        .getOrNull() ?: "new"
+                    runCatching {
+                        activePc.getStats { report ->
+                            if (isDisposed) return@getStats
+                            val extracted = CallNetworkDiagnosticsEngine.extractFromRtcStatsReport(
+                                report = report,
+                                rtcState = _connectionState.value,
+                                iceConnectionState = iceName,
+                                hasTurnConfigured = hasTurnRelay,
+                                previousSample = lastBitrateSample
+                            )
+                            lastBitrateSample = extracted.nextSample
+                            _networkDiagnostics.value = extracted.diagnostics
+                        }
+                    }
+                }
+                delay(2_000L)
+            }
+        }
     }
 
     fun setMuted(muted: Boolean) {
@@ -1288,6 +1353,9 @@ class WebRtcCallClient(
         releaseScreenResources()
         ScreenShareService.stop(appContext)
 
+        statsPollingJob?.cancel()
+        statsPollingJob = null
+        lastBitrateSample = null
         disconnectedRetryJobs.values.forEach { it.cancel() }
         disconnectedRetryJobs.clear()
         peerConnections.values.forEach { pc ->

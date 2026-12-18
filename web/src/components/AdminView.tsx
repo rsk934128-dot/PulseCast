@@ -1,6 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   BarChart3,
+  CheckCircle2,
+  Circle,
   Eye,
   EyeOff,
   Film,
@@ -9,10 +13,12 @@ import {
   PhoneOff,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
   Users,
   Video,
+  Wrench,
   X
 } from "lucide-react";
 import {
@@ -38,7 +44,25 @@ import {
   resolveIsDeviceOnline
 } from "../repository";
 import { formatDuration, toThumbnailDataUrl } from "../mediaUtils";
-import { buildIceConfiguration, isRelayUrl, parseTurnUrlsInput } from "../webrtcConfig";
+import {
+  TURN_RELAY_PRESETS,
+  buildIceConfiguration,
+  evaluateTurnReadiness,
+  isRelayUrl,
+  parseTurnUrlsInput
+} from "../webrtcConfig";
+import {
+  analyzeIceConnectionTroubleshooting,
+  appendTcpTlsFallbackUrls,
+  fixMalformedIceUrls,
+  type TroubleshootingActionType
+} from "../iceTroubleshooting";
+import {
+  createIdleStunTurnProbeResult,
+  runLiveStunTurnProbe,
+  type StunTurnProbeResult
+} from "../stunTurnProbe";
+import { StunTurnProbePanel } from "./NetworkDiagnosticGauge";
 import { AdminRemoteMonitorCard } from "./RemoteDeviceStage";
 import type {
   AdminRecord,
@@ -193,6 +217,17 @@ export function AdminView({
   const [turnCredentialInput, setTurnCredentialInput] = useState(
     () => publicAppConfig?.turnCredential || ""
   );
+  const [stunTurnProbe, setStunTurnProbe] = useState<StunTurnProbeResult>(() =>
+    createIdleStunTurnProbeResult(false)
+  );
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort();
+    };
+  }, []);
+  const [selectedTurnPresetId, setSelectedTurnPresetId] = useState<string | null>(null);
   const [savingTurn, setSavingTurn] = useState(false);
   const [showGrantModal, setShowGrantModal] = useState(false);
   const [grantUid, setGrantUid] = useState("");
@@ -212,6 +247,110 @@ export function AdminView({
   ]);
 
   const iceSummary = useMemo(() => buildIceConfiguration(publicAppConfig), [publicAppConfig]);
+  const turnReadiness = useMemo(
+    () => evaluateTurnReadiness(turnUrlsInput, turnUsernameInput, turnCredentialInput),
+    [turnUrlsInput, turnUsernameInput, turnCredentialInput]
+  );
+  const activeTurnPreset = useMemo(
+    () =>
+      TURN_RELAY_PRESETS.find((preset) => preset.id === selectedTurnPresetId) ||
+      TURN_RELAY_PRESETS[0],
+    [selectedTurnPresetId]
+  );
+
+  const troubleshootingCards = useMemo(
+    () =>
+      analyzeIceConnectionTroubleshooting({
+        urlsRaw: turnUrlsInput,
+        username: turnUsernameInput,
+        credential: turnCredentialInput,
+        savedConfig: publicAppConfig,
+        probeResult: stunTurnProbe
+      }),
+    [turnUrlsInput, turnUsernameInput, turnCredentialInput, publicAppConfig, stunTurnProbe]
+  );
+
+  const saveTurnRelaySettings = async () => {
+    const parsedUrls = parseTurnUrlsInput(turnUrlsInput);
+    if (turnUrlsInput.trim() && parsedUrls.length === 0) {
+      onNotify("Enter valid turn:, turns:, or stun: server URLs.");
+      return;
+    }
+    setSavingTurn(true);
+    try {
+      await adminSavePublicAppConfig({
+        webBaseUrl:
+          publicAppConfig?.webBaseUrl ||
+          (typeof window !== "undefined" && window.location.origin.startsWith("https://")
+            ? window.location.origin
+            : "https://callsync-ten.vercel.app"),
+        turnUrls: parsedUrls,
+        turnUsername: turnUsernameInput,
+        turnCredential: turnCredentialInput,
+        updatedBy: currentUserId
+      });
+      onNotify(
+        parsedUrls.some(isRelayUrl)
+          ? "Cross-network TURN relay saved for Android & Web."
+          : "Network ICE configuration updated."
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save TURN configuration.");
+    } finally {
+      setSavingTurn(false);
+    }
+  };
+
+  const runAdminStunTurnProbe = () => {
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    const draftConfig: PublicAppConfig = {
+      webBaseUrl: publicAppConfig?.webBaseUrl || "https://callsync-ten.vercel.app",
+      turnUrls: parseTurnUrlsInput(turnUrlsInput),
+      turnUsername: turnUsernameInput.trim(),
+      turnCredential: turnCredentialInput.trim()
+    };
+    const effectiveIce = buildIceConfiguration(draftConfig);
+    void runLiveStunTurnProbe({
+      iceServers: effectiveIce.iceServers,
+      hasTurnConfigured: effectiveIce.hasTurnRelay,
+      onUpdate: (next) => setStunTurnProbe(next),
+      signal: controller.signal
+    });
+  };
+
+  const handleTroubleshootingAction = (actionType: TroubleshootingActionType) => {
+    if (actionType === "apply_metered_tcp_tls_preset") {
+      const preset =
+        TURN_RELAY_PRESETS.find((p) => p.id === "metered_global_tcp") || TURN_RELAY_PRESETS[0];
+      setSelectedTurnPresetId(preset.id);
+      setTurnUrlsInput(preset.urls.join("\n"));
+      return;
+    }
+    if (actionType === "apply_regional_low_latency_preset") {
+      const preset =
+        TURN_RELAY_PRESETS.find((p) => p.id === "metered_standard") || TURN_RELAY_PRESETS[0];
+      setSelectedTurnPresetId(preset.id);
+      setTurnUrlsInput(preset.urls.join("\n"));
+      return;
+    }
+    if (actionType === "append_tcp_tls_fallback") {
+      setTurnUrlsInput((prev) => appendTcpTlsFallbackUrls(prev));
+      return;
+    }
+    if (actionType === "fix_malformed_urls") {
+      setTurnUrlsInput((prev) => fixMalformedIceUrls(prev));
+      return;
+    }
+    if (actionType === "save_config") {
+      void saveTurnRelaySettings();
+      return;
+    }
+    if (actionType === "run_probe") {
+      runAdminStunTurnProbe();
+    }
+  };
 
   const q = search.trim().toLowerCase();
   const activeCallCount = calls.filter((c) => c.status !== "ended").length;
@@ -850,40 +989,107 @@ export function AdminView({
               {iceSummary.hasTurnRelay ? "TURN Relay Active" : "STUN Only"}
             </span>
           </div>
-          <p style={{ color: "var(--text-secondary)", fontSize: "0.88rem", lineHeight: 1.55, marginBottom: 16 }}>
+          <p style={{ color: "var(--text-secondary)", fontSize: "0.88rem", lineHeight: 1.55, marginBottom: 14 }}>
             Audio &amp; video calls across separate networks (4G/5G mobile data ↔ Wi-Fi or symmetric NAT) require a TURN/TURNS relay server to pass media packets when direct peer-to-peer UDP is blocked. Saving here updates both Web and Android immediately.
           </p>
+
+          <div
+            style={{
+              marginBottom: 16,
+              padding: 12,
+              borderRadius: 12,
+              background: "rgba(255, 255, 255, 0.03)",
+              border: "1px solid var(--border-subtle)"
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: "0.84rem",
+                fontWeight: 600,
+                marginBottom: 8
+              }}
+            >
+              <SlidersHorizontal size={15} style={{ color: "var(--accent-cyan)" }} />
+              Guided TURN Setup Presets
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+              {TURN_RELAY_PRESETS.map((preset) => {
+                const active = selectedTurnPresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`btn btn-sm ${active ? "btn-primary" : "btn-secondary"}`}
+                    onClick={() => {
+                      setSelectedTurnPresetId(preset.id);
+                      setTurnUrlsInput(preset.urls.join("\n"));
+                    }}
+                  >
+                    {preset.label} · {preset.badge}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              style={{
+                fontSize: "0.8rem",
+                color: "var(--text-secondary)",
+                lineHeight: 1.5,
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "rgba(15, 23, 42, 0.55)",
+                border: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6
+              }}
+            >
+              {activeTurnPreset.recommendedFor && (
+                <div style={{ fontWeight: 600, color: "var(--accent-cyan)", fontSize: "0.8rem" }}>
+                  {activeTurnPreset.recommendedFor}
+                </div>
+              )}
+              {activeTurnPreset.transportProtocols.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {activeTurnPreset.transportProtocols.map((protocol) => (
+                    <span
+                      key={protocol}
+                      style={{
+                        fontSize: "0.7rem",
+                        fontWeight: 600,
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        background: "rgba(34, 211, 238, 0.14)",
+                        color: "var(--accent-cyan)",
+                        border: "1px solid rgba(34, 211, 238, 0.3)"
+                      }}
+                    >
+                      {protocol}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div>{activeTurnPreset.setupGuide}</div>
+              <div
+                style={{
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                  fontSize: "0.72rem",
+                  color: "var(--text-muted)",
+                  wordBreak: "break-word"
+                }}
+              >
+                {activeTurnPreset.urls.join("  •  ")}
+              </div>
+            </div>
+          </div>
+
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              const parsedUrls = parseTurnUrlsInput(turnUrlsInput);
-              if (turnUrlsInput.trim() && parsedUrls.length === 0) {
-                onNotify("Enter valid turn:, turns:, or stun: server URLs.");
-                return;
-              }
-              setSavingTurn(true);
-              try {
-                await adminSavePublicAppConfig({
-                  webBaseUrl:
-                    publicAppConfig?.webBaseUrl ||
-                    (typeof window !== "undefined" && window.location.origin.startsWith("https://")
-                      ? window.location.origin
-                      : "https://callsync-ten.vercel.app"),
-                  turnUrls: parsedUrls,
-                  turnUsername: turnUsernameInput,
-                  turnCredential: turnCredentialInput,
-                  updatedBy: currentUserId
-                });
-                onNotify(
-                  parsedUrls.some(isRelayUrl)
-                    ? "Cross-network TURN relay saved for Android & Web."
-                    : "Network ICE configuration updated."
-                );
-              } catch (err) {
-                onNotify(err instanceof Error ? err.message : "Failed to save TURN configuration.");
-              } finally {
-                setSavingTurn(false);
-              }
+              await saveTurnRelaySettings();
             }}
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
@@ -916,6 +1122,198 @@ export function AdminView({
                 placeholder="Relay credential"
               />
             </div>
+
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                background: "rgba(15, 23, 42, 0.55)",
+                border: turnReadiness.isReadyForCrossNetwork
+                  ? "1px solid rgba(52, 211, 153, 0.4)"
+                  : "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6
+              }}
+            >
+              <div
+                style={{
+                  fontSize: "0.82rem",
+                  fontWeight: 600,
+                  color: turnReadiness.isReadyForCrossNetwork ? "#34d399" : "var(--text-primary)"
+                }}
+              >
+                {turnReadiness.isReadyForCrossNetwork
+                  ? "Ready for cross-network Android & Web calls"
+                  : "Cross-Network Readiness Check"}
+              </div>
+              {[
+                {
+                  label: `TURN / TURNS relay URL configured (${turnReadiness.validUrls.length} valid)`,
+                  ok: turnReadiness.hasRelayUrl
+                },
+                {
+                  label: "Mobile-friendly TCP 80 / TLS 443 transport included",
+                  ok: turnReadiness.hasTlsOrTcpPort
+                },
+                {
+                  label: "Relay username & credential provided",
+                  ok: turnReadiness.hasCredentials
+                }
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: "0.78rem",
+                    color: item.ok ? "var(--text-primary)" : "var(--text-secondary)"
+                  }}
+                >
+                  {item.ok ? (
+                    <CheckCircle2 size={14} style={{ color: "#34d399", flexShrink: 0 }} />
+                  ) : (
+                    <Circle size={14} style={{ color: "var(--text-secondary)", flexShrink: 0 }} />
+                  )}
+                  <span>{item.label}</span>
+                </div>
+              ))}
+            </div>
+
+            {troubleshootingCards.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  marginTop: 4
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: "0.84rem",
+                    fontWeight: 600,
+                    color: "var(--text-primary)"
+                  }}
+                >
+                  <Wrench size={15} style={{ color: "var(--accent-cyan)" }} />
+                  Automated ICE Troubleshooting
+                </div>
+                {troubleshootingCards.map((card) => {
+                  const accent =
+                    card.severity === "critical"
+                      ? "#f87171"
+                      : card.severity === "warning"
+                        ? "#fbbf24"
+                        : "#34d399";
+                  const bg =
+                    card.severity === "critical"
+                      ? "rgba(248, 113, 113, 0.1)"
+                      : card.severity === "warning"
+                        ? "rgba(251, 191, 36, 0.1)"
+                        : "rgba(52, 211, 153, 0.1)";
+                  const border =
+                    card.severity === "critical"
+                      ? "rgba(248, 113, 113, 0.4)"
+                      : card.severity === "warning"
+                        ? "rgba(251, 191, 36, 0.4)"
+                        : "rgba(52, 211, 153, 0.4)";
+                  const badgeText =
+                    card.severity === "critical"
+                      ? "Action Required"
+                      : card.severity === "warning"
+                        ? "Recommended Fix"
+                        : "Healthy";
+
+                  return (
+                    <div
+                      key={card.id}
+                      style={{
+                        padding: 12,
+                        borderRadius: 12,
+                        background: bg,
+                        border: `1px solid ${border}`,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: "0.84rem",
+                            fontWeight: 600,
+                            color: "var(--text-primary)"
+                          }}
+                        >
+                          {card.severity === "critical" ? (
+                            <AlertCircle size={15} style={{ color: accent, flexShrink: 0 }} />
+                          ) : card.severity === "warning" ? (
+                            <AlertTriangle size={15} style={{ color: accent, flexShrink: 0 }} />
+                          ) : (
+                            <CheckCircle2 size={15} style={{ color: accent, flexShrink: 0 }} />
+                          )}
+                          <span>{card.title}</span>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: "0.7rem",
+                            fontWeight: 600,
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            color: accent,
+                            background: "rgba(15, 23, 42, 0.55)",
+                            whiteSpace: "nowrap"
+                          }}
+                        >
+                          {badgeText}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: "0.79rem",
+                          color: "var(--text-secondary)",
+                          lineHeight: 1.45
+                        }}
+                      >
+                        {card.summary}
+                      </div>
+                      {card.actionLabel && card.actionType && (
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={card.actionType === "save_config" && savingTurn}
+                            onClick={() => handleTroubleshootingAction(card.actionType!)}
+                            style={{
+                              borderColor: border,
+                              color: "var(--text-primary)"
+                            }}
+                          >
+                            {card.actionLabel}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
               <button type="submit" className="btn btn-primary" disabled={savingTurn}>
                 {savingTurn ? "Saving..." : "Save Relay Config"}
@@ -935,6 +1333,7 @@ export function AdminView({
                         turnCredential: "",
                         updatedBy: currentUserId
                       });
+                      setSelectedTurnPresetId(null);
                       setTurnUrlsInput("");
                       setTurnUsernameInput("");
                       setTurnCredentialInput("");
@@ -951,6 +1350,15 @@ export function AdminView({
               )}
             </div>
           </form>
+
+          <div style={{ marginTop: 18 }}>
+            <StunTurnProbePanel
+              result={stunTurnProbe}
+              hasTurnConfigured={turnReadiness.hasRelayUrl}
+              onRunProbe={runAdminStunTurnProbe}
+              title="Live STUN / TURN Latency & Packet Loss Gauge"
+            />
+          </div>
         </section>
       )}
 

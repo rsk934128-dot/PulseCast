@@ -17,7 +17,80 @@ data class IceServerSpec(
     val credential: String? = null
 )
 
+data class TurnRelayPreset(
+    val id: String,
+    val label: String,
+    val badge: String,
+    val urls: List<String>,
+    val setupGuide: String,
+    val transportProtocols: List<String> = emptyList(),
+    val recommendedFor: String = ""
+)
+
+data class TurnRelayReadiness(
+    val validUrls: List<String>,
+    val hasRelayUrl: Boolean,
+    val hasTlsOrTcpPort: Boolean,
+    val hasCredentials: Boolean,
+    val isReadyForCrossNetwork: Boolean
+)
+
 object WebRtcIceConfig {
+    val TURN_RELAY_PRESETS: List<TurnRelayPreset> = listOf(
+        TurnRelayPreset(
+            id = "metered_global_tcp",
+            label = "Metered Global (Port 80 & 443 TLS)",
+            badge = "Recommended Mobile",
+            urls = listOf(
+                "turn:global.relay.metered.ca:80",
+                "turn:global.relay.metered.ca:80?transport=tcp",
+                "turns:global.relay.metered.ca:443?transport=tcp"
+            ),
+            setupGuide = "Uses standard HTTP/HTTPS ports (80 TCP & 443 TLS) to bypass strict mobile CGNAT and Wi-Fi firewalls. Paste your Metered OpenRelay or Pro username & credential below.",
+            transportProtocols = listOf("UDP 80", "TCP 80", "TLS 443"),
+            recommendedFor = "Best for 4G/5G carrier CGNAT & strict office/school Wi-Fi"
+        ),
+        TurnRelayPreset(
+            id = "metered_standard",
+            label = "Metered Standard (UDP/TCP 80 & 443)",
+            badge = "Low Latency",
+            urls = listOf(
+                "turn:standard.relay.metered.ca:80",
+                "turn:standard.relay.metered.ca:80?transport=tcp",
+                "turns:standard.relay.metered.ca:443?transport=tcp"
+            ),
+            setupGuide = "Balanced regional TURN relay supporting UDP for speed and TCP/TLS fallback for restricted networks.",
+            transportProtocols = listOf("UDP 80", "TCP 80", "TLS 443"),
+            recommendedFor = "Best for home Wi-Fi ↔ mobile calls prioritizing low jitter"
+        ),
+        TurnRelayPreset(
+            id = "coturn_self_hosted",
+            label = "Self-Hosted Coturn (3478 & 5349 TLS)",
+            badge = "Custom Server",
+            urls = listOf(
+                "turn:turn.yourdomain.com:3478?transport=udp",
+                "turn:turn.yourdomain.com:3478?transport=tcp",
+                "turns:turn.yourdomain.com:5349?transport=tcp"
+            ),
+            setupGuide = "Replace turn.yourdomain.com with your VPS hostname running Coturn, and enter your Coturn long-term username & password.",
+            transportProtocols = listOf("UDP 3478", "TCP 3478", "TLS 5349"),
+            recommendedFor = "Dedicated VPS control with custom Coturn credentials"
+        ),
+        TurnRelayPreset(
+            id = "cloudflare_calls_turn",
+            label = "Cloudflare / Twilio TLS 443",
+            badge = "Enterprise TLS",
+            urls = listOf(
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:3478?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp"
+            ),
+            setupGuide = "Enter your Cloudflare Calls or Twilio TURN URLs along with the generated short/long-lived username and credential.",
+            transportProtocols = listOf("UDP 3478", "TCP 3478", "TLS 5349"),
+            recommendedFor = "Global anycast edge relays & enterprise deployments"
+        )
+    )
+
     val DEFAULT_STUN_URLS: List<String> = listOf(
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
@@ -47,6 +120,30 @@ object WebRtcIceConfig {
             .filter { isValidIceUrl(it) }
             .distinct()
             .take(8)
+    }
+
+    fun evaluateTurnReadiness(
+        urlsRaw: String,
+        username: String,
+        credential: String
+    ): TurnRelayReadiness {
+        val parsed = parseTurnUrlsInput(urlsRaw)
+        val hasRelay = parsed.any { isRelayUrl(it) }
+        val hasFirewallFriendlyPort = parsed.any { url ->
+            val lower = url.lowercase()
+            lower.startsWith("turns:") ||
+                lower.contains(":443") ||
+                lower.contains(":80") ||
+                lower.contains("transport=tcp")
+        }
+        val hasCreds = username.trim().isNotEmpty() && credential.trim().isNotEmpty()
+        return TurnRelayReadiness(
+            validUrls = parsed,
+            hasRelayUrl = hasRelay,
+            hasTlsOrTcpPort = hasFirewallFriendlyPort,
+            hasCredentials = hasCreds,
+            isReadyForCrossNetwork = hasRelay && hasCreds
+        )
     }
 
     fun hasRelayServer(turnConfig: TurnRelayConfig?): Boolean {

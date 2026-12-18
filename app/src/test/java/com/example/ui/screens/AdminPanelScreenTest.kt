@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
@@ -8,6 +12,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.example.data.AdminRecord
@@ -306,5 +311,47 @@ class AdminPanelScreenTest {
         composeRule.onNodeWithTag("remote_consent_allow_button").assertIsDisplayed()
         composeRule.onNodeWithTag("remote_consent_decline_button").performClick()
         assertTrue(declined)
+    }
+
+    @Test
+    fun adminTurnRelayCard_selectingPresetPopulatesUrlsAndUpdatesReadiness() {
+        var savedUrls = ""
+        var savedUser = ""
+        var savedCred = ""
+
+        composeRule.setContent {
+            PulseCastTheme {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    AdminTurnRelayCard(
+                        publicAppConfig = null,
+                        onSaveTurnConfig = { urls, user, cred ->
+                            savedUrls = urls
+                            savedUser = user
+                            savedCred = cred
+                        }
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("admin_turn_setup_guide").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_preset_protocols_row").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_preset_recommended_for").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_troubleshooting_section").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_troubleshooting_card_missing_turn_relay").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_troubleshooting_action_missing_turn_relay").performScrollTo().performClick()
+        composeRule.onNodeWithTag("admin_turn_username_input").performScrollTo().performTextReplacement("pulse_user")
+        composeRule.onNodeWithTag("admin_turn_credential_input").performScrollTo().performTextReplacement("pulse_pass")
+        composeRule.onNodeWithTag("admin_troubleshooting_card_unsaved_turn_changes").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_troubleshooting_action_unsaved_turn_changes").performScrollTo().performClick()
+        composeRule.onNodeWithTag("admin_turn_readiness_checklist").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("stun_turn_probe_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("latency_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("packet_loss_diagnostic_gauge").assertIsDisplayed()
+        composeRule.onNodeWithTag("admin_run_stun_turn_probe_button").performScrollTo().assertIsDisplayed()
+
+        assertTrue(savedUrls.contains("global.relay.metered.ca:80"))
+        assertEquals("pulse_user", savedUser)
+        assertEquals("pulse_pass", savedCred)
     }
 }

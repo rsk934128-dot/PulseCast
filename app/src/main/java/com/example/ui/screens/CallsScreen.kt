@@ -51,11 +51,13 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.VideoCall
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
@@ -66,12 +68,15 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -90,6 +95,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -97,8 +103,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.calls.BackgroundCallReadinessCard
+import com.example.calls.CallNetworkDiagnostics
+import com.example.calls.CallNetworkDiagnosticsEngine
+import com.example.calls.DualNetworkMetricGauges
+import com.example.calls.NetworkQualityTier
 import com.example.calls.RtcConnectionState
 import com.example.calls.ScreenShareService
+import com.example.calls.StunTurnProbeDiagnosticCard
+import com.example.calls.StunTurnProbeRunner
 import com.example.calls.TurnRelayConfig
 import com.example.calls.WebRtcCallClient
 import com.example.data.CallSession
@@ -149,6 +161,12 @@ fun CallsScreen(
     var pendingCallTypePrompt by remember { mutableStateOf<String?>(null) }
     val selectedTargetCreator = remember(otherCreators, selectedTargetId) {
         otherCreators.firstOrNull { it.userId == selectedTargetId }
+    }
+    val lobbyContext = LocalContext.current
+    val probeRunner = remember(lobbyContext) { StunTurnProbeRunner(lobbyContext) }
+    val probeState by probeRunner.state.collectAsStateWithLifecycle()
+    DisposableEffect(probeRunner) {
+        onDispose { probeRunner.dispose() }
     }
 
     if (pendingCallTypePrompt != null) {
@@ -449,6 +467,16 @@ fun CallsScreen(
                 }
             }
 
+            item {
+                StunTurnProbeDiagnosticCard(
+                    probeState = probeState,
+                    hasTurnConfigured = turnConfig?.isConfigured == true,
+                    onRunProbe = { probeRunner.startProbe(turnConfig) },
+                    title = "Cross-Network STUN / TURN Diagnostic",
+                    buttonTestTag = "calls_run_stun_turn_probe_button"
+                )
+            }
+
             if (otherCreators.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -715,7 +743,8 @@ internal fun ActiveCallStage(
     peerAvatarBase64: String? = null,
     peerFallbackName: String? = null,
     turnConfig: TurnRelayConfig? = null,
-    initialShowCrossNetworkHint: Boolean = false
+    initialShowCrossNetworkHint: Boolean = false,
+    initialShowDiagnosticsPanel: Boolean = false
 ) {
     var isCameraEnabled by remember(session.roomCode) { mutableStateOf(session.callType != "audio") }
     val requiredPermissions = remember(isCameraEnabled) {
@@ -751,7 +780,8 @@ internal fun ActiveCallStage(
             peerAvatarBase64 = peerAvatarBase64,
             peerFallbackName = peerFallbackName,
             turnConfig = turnConfig,
-            initialShowCrossNetworkHint = initialShowCrossNetworkHint
+            initialShowCrossNetworkHint = initialShowCrossNetworkHint,
+            initialShowDiagnosticsPanel = initialShowDiagnosticsPanel
         )
     }
 }
@@ -778,7 +808,8 @@ private fun ActiveCallStageContent(
     peerAvatarBase64: String? = null,
     peerFallbackName: String? = null,
     turnConfig: TurnRelayConfig? = null,
-    initialShowCrossNetworkHint: Boolean = false
+    initialShowCrossNetworkHint: Boolean = false,
+    initialShowDiagnosticsPanel: Boolean = false
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -830,6 +861,10 @@ private fun ActiveCallStageContent(
     val isMediaReady by rtcClient.isMediaReady.collectAsStateWithLifecycle()
     val isScreenSharing by rtcClient.isScreenSharing.collectAsStateWithLifecycle()
     val cameraError by rtcClient.cameraError.collectAsStateWithLifecycle()
+    val networkDiagnostics by rtcClient.networkDiagnostics.collectAsStateWithLifecycle()
+    var showDiagnosticsPanel by remember(session.roomCode, initialShowDiagnosticsPanel) {
+        mutableStateOf(initialShowDiagnosticsPanel)
+    }
     var showCrossNetworkHint by remember(session.roomCode, initialShowCrossNetworkHint) {
         mutableStateOf(initialShowCrossNetworkHint)
     }
@@ -1142,6 +1177,43 @@ private fun ActiveCallStageContent(
                                 rtcState = rtcState,
                                 activeStartedAtElapsedMs = activeStartedAtElapsedMs
                             )
+                            val diagTint = when (networkDiagnostics.qualityTier) {
+                                NetworkQualityTier.EXCELLENT,
+                                NetworkQualityTier.GOOD -> EmeraldMint
+                                NetworkQualityTier.FAIR,
+                                NetworkQualityTier.CONNECTING -> Color(0xFFFBBF24)
+                                NetworkQualityTier.POOR -> Color(0xFFF87171)
+                            }
+                            Surface(
+                                onClick = { showDiagnosticsPanel = !showDiagnosticsPanel },
+                                shape = RoundedCornerShape(999.dp),
+                                color = diagTint.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, diagTint.copy(alpha = 0.36f)),
+                                modifier = Modifier
+                                    .padding(top = 4.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("call_network_diagnostics_chip")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.SignalCellularAlt,
+                                        contentDescription = "Toggle call network diagnostics",
+                                        tint = diagTint,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = CallNetworkDiagnosticsEngine.formatCompactBadge(networkDiagnostics),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = diagTint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                             if (isScreenSharing) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1216,16 +1288,25 @@ private fun ActiveCallStageContent(
                 }
             }
 
-            if (showCrossNetworkHint || showLocalPip) {
+            if (showCrossNetworkHint || showLocalPip || showDiagnosticsPanel) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.Top
                 ) {
-                    Box(
+                    Column(
                         modifier = Modifier.weight(1f),
-                        contentAlignment = Alignment.TopStart
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.Start
                     ) {
+                        if (showDiagnosticsPanel) {
+                            CallNetworkDiagnosticsCard(
+                                diagnostics = networkDiagnostics,
+                                hasTurnRelay = rtcClient.hasTurnRelay,
+                                onRefreshIce = { rtcClient.triggerIceRestart() },
+                                onDismiss = { showDiagnosticsPanel = false }
+                            )
+                        }
                         if (showCrossNetworkHint) {
                             Surface(
                                 color = Color(0xD90F172A),
@@ -1427,6 +1508,160 @@ private fun ActiveCallStageContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CallNetworkDiagnosticsCard(
+    diagnostics: CallNetworkDiagnostics,
+    hasTurnRelay: Boolean,
+    onRefreshIce: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val qualityTint = when (diagnostics.qualityTier) {
+        NetworkQualityTier.EXCELLENT,
+        NetworkQualityTier.GOOD -> EmeraldMint
+        NetworkQualityTier.FAIR,
+        NetworkQualityTier.CONNECTING -> Color(0xFFFBBF24)
+        NetworkQualityTier.POOR -> Color(0xFFF87171)
+    }
+    val candidateDetail = listOfNotNull(
+        diagnostics.localCandidateType,
+        diagnostics.remoteCandidateType
+    ).takeIf { it.isNotEmpty() }?.joinToString("→")
+
+    Surface(
+        color = Color(0xEB0B111E),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, qualityTint.copy(alpha = 0.4f)),
+        modifier = Modifier
+            .widthIn(max = 260.dp)
+            .testTag("call_network_diagnostics_panel")
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SignalCellularAlt,
+                        contentDescription = null,
+                        tint = qualityTint,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Network Diagnostics",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("diagnostics_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close network diagnostics",
+                        tint = Color.White.copy(alpha = 0.78f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+
+            DualNetworkMetricGauges(
+                rttMs = diagnostics.rttMs,
+                packetLossPct = diagnostics.packetLossPct,
+                compact = true
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DiagnosticsMetricCell(
+                    label = "Route",
+                    value = if (candidateDetail != null) {
+                        "${CallNetworkDiagnosticsEngine.formatRouteLabel(diagnostics.routeType)} ($candidateDetail)"
+                    } else {
+                        CallNetworkDiagnosticsEngine.formatRouteLabel(diagnostics.routeType)
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                DiagnosticsMetricCell(
+                    label = "Bitrate",
+                    value = diagnostics.kbps?.let { "$it kbps" } ?: "Measuring…",
+                    modifier = Modifier.weight(1f)
+                )
+                DiagnosticsMetricCell(
+                    label = "TURN",
+                    value = if (hasTurnRelay) "Ready" else "STUN only",
+                    valueColor = if (hasTurnRelay) EmeraldMint else Color(0xFFFDE68A),
+                    modifier = Modifier.weight(0.85f)
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onRefreshIce,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("diagnostics_reconnect_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Refresh ICE",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsMetricCell(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = Color.White
+) {
+    Column(modifier = modifier) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontSize = 10.sp,
+            color = Color.White.copy(alpha = 0.62f),
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

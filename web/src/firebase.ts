@@ -6,7 +6,8 @@ import { getStorage, type FirebaseStorage } from "firebase/storage";
 const DEFAULT_PROJECT_ID = "gen-lang-client-0094828632";
 const DEFAULT_DATABASE_ID = "ai-studio-android-pulsecas-9e6b52a5-7c12-482d-961e-c26729bf0f15";
 const DEFAULT_SENDER_ID = "210855174891";
-const DEFAULT_API_KEY = "AIzaSyBypqC7l1KbF-Tnmwpb2LPAqnWsJrEqdTw";
+const DEFAULT_API_KEY = "AIzaSyBZ3Z38IW2X27sTF4VhqE_vP6tlByH3VQU";
+const DEFAULT_APP_ID = "1:210855174891:web:cae0111cd817135675d4ae";
 const RUNTIME_CONFIG_STORAGE_KEY = "pulsecast_web_firebase_config_v1";
 
 export interface RuntimeFirebaseConfig {
@@ -109,7 +110,7 @@ export const firebaseWebConfig = {
   appId:
     import.meta.env.VITE_FIREBASE_APP_ID?.trim() ||
     runtimeOverride.appId?.trim() ||
-    "",
+    DEFAULT_APP_ID,
   databaseId:
     import.meta.env.VITE_FIRESTORE_DATABASE_ID?.trim() ||
     runtimeOverride.databaseId?.trim() ||
